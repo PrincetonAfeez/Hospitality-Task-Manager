@@ -7,9 +7,11 @@
   <meta name="theme-color" content="#172026">
   <link rel="manifest" href="{% static 'shifts/manifest.webmanifest' %}">
   <link rel="stylesheet" href="{% static 'shifts/app.css' %}">
-  {# Vendored, not CDN: an offline-first PWA cannot depend on unpkg being
-     reachable, and a third-party script tag on an authenticated page is a
-     supply-chain path into every shift. #}
+  {% comment %}
+    Vendored, not CDN: an offline-first PWA cannot depend on unpkg being
+    reachable, and a third-party script tag on an authenticated page is a
+    supply-chain path into every shift.
+  {% endcomment %}
   <script src="{% static 'shifts/htmx.min.js' %}" defer></script>
   <script src="{% static 'shifts/app.js' %}" defer></script>
   <title>{% block title %}Shift OS{% endblock %}</title>

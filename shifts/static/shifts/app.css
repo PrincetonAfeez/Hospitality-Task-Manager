@@ -202,3 +202,51 @@ textarea.field { resize: vertical; }
   body { background: #fff; color: #111; }
   .panel { border-color: #999; background: #fff; }
 }
+
+/* --- Remediation pass additions ------------------------------------------ */
+
+/* Blocking work must read as blocking at a glance on the floor. */
+.chip-blocking {
+  background: #7a2e2e;
+  color: #ffd9d9;
+  font-weight: 600;
+}
+
+.warning-text {
+  color: #d98a4b;
+}
+
+.task-queued {
+  border-left: 3px solid #d98a4b;
+}
+
+.task-completion_pending_evidence,
+.task-evidence_rejected {
+  border-left: 3px solid #d98a4b;
+}
+
+.inline-form {
+  display: inline;
+}
+
+.linklike {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+  font: inherit;
+}
+
+.offline-shell {
+  max-width: 32rem;
+  margin: 4rem auto;
+  padding: 0 1.5rem;
+  text-align: center;
+}
+
+.message.warning {
+  background: #4a3520;
+  color: #f0d5b8;
+}

@@ -46,9 +46,11 @@
           </form>
         </details>
 
-        {# Skipping a blocking task is a manager decision and needs a typed
-           reason; the hidden hardcoded value this replaced meant every skip in
-           the audit trail read "Skipped from floor dashboard". #}
+        {% comment %}
+          Skipping a blocking task is a manager decision and needs a typed
+          reason; the hidden hardcoded value this replaced meant every skip in
+          the audit trail read "Skipped from floor dashboard".
+        {% endcomment %}
         {% if not task.blocks_phase_exit or can_manage %}
           <details class="evidence-details">
             <summary class="button">Skip</summary>

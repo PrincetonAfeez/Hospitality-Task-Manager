@@ -1,3 +1,9 @@
+{% load tz %}
+{% comment %}
+  Render every datetime on this page in the venue's wall clock. TIME_ZONE is
+  UTC, so an 11:00 PM closing task was being shown to the floor as 6:00 AM.
+{% endcomment %}
+{% timezone location.timezone %}
 <div id="dashboard" class="dashboard">
   <section class="hero-band">
     <div>
@@ -17,8 +23,10 @@
         <form method="post" action="{% url 'shift_action' shift.id 'start_opening' %}">{% csrf_token %}<button class="primary">Open</button></form>
       {% elif shift.state == "opening" and can_manage %}
         <form method="post" action="{% url 'shift_action' shift.id 'open_service' %}">{% csrf_token %}<button class="primary">Run</button></form>
-        {# Force overrides now capture a real typed reason. The hidden constant
-           this replaced put the same sentence in the audit trail every time. #}
+        {% comment %}
+          Force overrides now capture a real typed reason. The hidden constant
+          this replaced put the same sentence in the audit trail every time.
+        {% endcomment %}
         <details class="evidence-details">
           <summary class="button">Force</summary>
           <form method="post" action="{% url 'shift_action' shift.id 'force_open' %}" class="evidence-form">
@@ -128,3 +136,4 @@
     </aside>
   </div>
 </div>
+{% endtimezone %}

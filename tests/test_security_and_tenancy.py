@@ -19,7 +19,6 @@ from shifts.models import (
     EvidenceArtifact,
     ManagerLogEntry,
     Shift,
-    TaskInstance,
 )
 from shifts.policies import InsufficientTier
 from shifts.services import (
@@ -30,7 +29,7 @@ from shifts.services import (
     start_task,
     transition_shift,
 )
-from tests.factories import Tenant, make_user, photo_upload
+from tests.factories import Tenant
 
 
 def login(username: str) -> Client:

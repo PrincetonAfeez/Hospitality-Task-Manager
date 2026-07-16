@@ -1,6 +1,8 @@
 {% extends "shifts/base.html" %}
+{% load tz %}
 {% block title %}Handoff · Shift OS{% endblock %}
 {% block content %}
+{% timezone shift.location.timezone %}
 <section class="handoff">
   <div class="section-head">
     <div>
@@ -8,9 +10,11 @@
       <h1>Handoff · {{ shift.business_date }}</h1>
     </div>
     {% if not packet %}
-      {# Posts to a dedicated endpoint. This used to be a bare <form method="post">
-         back to the preview view, which the dashboard only ever reached with an
-         <a href> -- so the packet could never actually be frozen. #}
+      {% comment %}
+        Posts to a dedicated endpoint. This used to be a bare form posting back
+        to the preview view, which the dashboard only ever reached with an
+        anchor tag -- so the packet could never actually be frozen.
+      {% endcomment %}
       <form method="post" action="{% url 'freeze_handoff' shift.id %}">
         {% csrf_token %}<button class="primary">Freeze Packet</button>
       </form>
@@ -94,4 +98,5 @@
     <p class="subtle">The packet is still a live projection. Freeze it to snapshot the shift.</p>
   {% endif %}
 </section>
+{% endtimezone %}
 {% endblock %}
