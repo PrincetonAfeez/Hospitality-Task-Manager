@@ -1,0 +1,9 @@
+{
+  "name": "Shift OS",
+  "short_name": "Shift OS",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#11161a",
+  "theme_color": "#172026",
+  "icons": []
+}

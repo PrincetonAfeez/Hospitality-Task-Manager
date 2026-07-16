@@ -1,0 +1,12 @@
+{% extends "shifts/base.html" %}
+{% block title %}Sign In · Shift OS{% endblock %}
+{% block content %}
+<section class="login-shell">
+  <form class="panel login-panel" method="post">
+    {% csrf_token %}
+    <h1>Shift OS</h1>
+    {{ form.as_p }}
+    <button class="primary wide">Sign in</button>
+  </form>
+</section>
+{% endblock %}

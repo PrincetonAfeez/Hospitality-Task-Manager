@@ -1,0 +1,46 @@
+from django.contrib import admin
+
+from . import models
+
+
+for model in [
+    models.Organization,
+    models.Location,
+    models.Station,
+    models.Membership,
+    models.ShiftTemplate,
+    models.ChecklistTemplate,
+    models.TemplateItem,
+    models.RecurringRule,
+    models.Shift,
+    models.TaskInstance,
+    models.EvidenceArtifact,
+    models.ManagerLogEntry,
+    models.EightySixItem,
+    models.AvailabilityEvent,
+    models.Incident,
+    models.GuestRecoveryAction,
+    models.ServiceStandard,
+    models.TimingCheck,
+    models.StandardMiss,
+    models.HandoffPacket,
+    models.HandoffDispatch,
+    models.Notification,
+    models.NotificationPolicy,
+    models.EscalationRule,
+    models.EscalationOccurrence,
+    models.ApiToken,
+    models.IntegrationConnection,
+    models.ImportRun,
+    models.ExportRun,
+    models.ChecklistLibrary,
+    models.LibraryTemplateVersion,
+    models.TemplateImport,
+    models.SupportAction,
+    models.DataRetentionPolicy,
+    models.OfflineReplayConflict,
+    models.AuditEvent,
+    models.DomainEvent,
+    models.OutboxEvent,
+]:
+    admin.site.register(model)

@@ -1,0 +1,12 @@
+{% extends "shifts/base.html" %}
+{% block title %}{{ location.name }} · Shift OS{% endblock %}
+{% block content %}
+<div
+  id="dashboard"
+  hx-get="{% url 'shift_dashboard_location' location.id %}"
+  hx-trigger="every 20s"
+  hx-swap="outerHTML"
+>
+  {% include "shifts/partials/dashboard_main.html" %}
+</div>
+{% endblock %}

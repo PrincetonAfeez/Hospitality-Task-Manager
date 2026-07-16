@@ -1,0 +1,36 @@
+{% extends "shifts/base.html" %}
+{% block title %}Handoff · Shift OS{% endblock %}
+{% block content %}
+<section class="handoff">
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">{{ shift.location.name }}</p>
+      <h1>Handoff · {{ shift.business_date }}</h1>
+    </div>
+    {% if not packet %}
+      <form method="post">{% csrf_token %}<button class="primary">Freeze Packet</button></form>
+    {% endif %}
+  </div>
+  {% if packet %}
+    <div class="panel print-panel">
+      <p class="subtle">Frozen {{ packet.frozen_at }}</p>
+      <h2>Tasks</h2>
+      <div class="compact-list">
+        {% for task in packet.snapshot.tasks %}
+          <div class="compact-row"><strong>{{ task.title }}</strong><span>{{ task.state }}</span></div>
+        {% endfor %}
+      </div>
+      <h2>Carry Forward</h2>
+      <div class="compact-list">
+        {% for entry in packet.snapshot.carry_forward %}
+          <div class="compact-row"><strong>{{ entry.body }}</strong><span>{{ entry.category }}</span></div>
+        {% empty %}<p class="subtle">No open carry-forward items.</p>{% endfor %}
+      </div>
+      <h2>86 / Incidents</h2>
+      <pre>{{ packet.snapshot|pprint }}</pre>
+    </div>
+  {% else %}
+    <p class="subtle">The packet is still a live projection.</p>
+  {% endif %}
+</section>
+{% endblock %}

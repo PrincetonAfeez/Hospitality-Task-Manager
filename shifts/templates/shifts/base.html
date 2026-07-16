@@ -1,0 +1,38 @@
+{% load static %}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#172026">
+  <link rel="manifest" href="{% static 'shifts/manifest.webmanifest' %}">
+  <link rel="stylesheet" href="{% static 'shifts/app.css' %}">
+  <script src="https://unpkg.com/htmx.org@2.0.4" defer></script>
+  <script src="{% static 'shifts/app.js' %}" defer></script>
+  <title>{% block title %}Shift OS{% endblock %}</title>
+</head>
+<body>
+  <header class="app-bar">
+    <a class="brand" href="{% url 'shift_dashboard' %}">Shift OS</a>
+    <div class="bar-actions">
+      {% if user.is_authenticated %}
+        <span class="sync-state" id="sync-state">Online</span>
+        <form method="post" action="{% url 'logout' %}">
+          {% csrf_token %}
+          <button class="icon-button" title="Log out" aria-label="Log out">⎋</button>
+        </form>
+      {% endif %}
+    </div>
+  </header>
+  {% if messages %}
+    <div class="messages" role="status">
+      {% for message in messages %}
+        <div class="message {{ message.tags }}">{{ message }}</div>
+      {% endfor %}
+    </div>
+  {% endif %}
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

@@ -1,0 +1,45 @@
+<article class="task-card task-{{ task.state }}">
+  <div class="task-main">
+    <div>
+      <p class="eyebrow">{{ task.get_phase_display }}{% if task.due_at %} · due {{ task.due_at|time:"g:i A" }}{% endif %}</p>
+      <h3>{{ task.title }}</h3>
+      {% if task.description %}<p class="subtle">{{ task.description }}</p>{% endif %}
+      <div class="chips">
+        <span>{{ task.get_state_display }}</span>
+        {% if task.evidence_kinds %}<span>Evidence</span>{% endif %}
+        {% if task.requires_verification %}<span>Verify</span>{% endif %}
+      </div>
+    </div>
+    <div class="task-actions">
+      {% if task.state == "pending" or task.state == "reopened" %}
+        <form method="post" action="{% url 'task_action' task.id 'start' %}">{% csrf_token %}<button>Start</button></form>
+      {% endif %}
+      {% if task.state == "pending" or task.state == "in_progress" or task.state == "overdue" or task.state == "reopened" %}
+        <details class="evidence-details">
+          <summary class="button primary">Done</summary>
+          <form method="post" enctype="multipart/form-data" action="{% url 'task_action' task.id 'complete' %}" class="evidence-form">
+            {% csrf_token %}
+            <select name="kind" class="field">
+              <option value="">No evidence</option>
+              <option value="text">Text note</option>
+              <option value="temperature">Temperature</option>
+              <option value="numeric">Numeric</option>
+              <option value="photo">Photo</option>
+            </select>
+            <input class="field" name="text_value" placeholder="Note">
+            <input class="field" name="numeric_value" type="number" step="0.01" placeholder="Value">
+            <input class="field" name="file" type="file" accept="image/*">
+            <label class="checkline"><input type="checkbox" name="captured_offline"> Captured offline</label>
+            <button class="primary">Complete</button>
+          </form>
+        </details>
+        <form method="post" action="{% url 'task_action' task.id 'skip' %}">
+          {% csrf_token %}<input type="hidden" name="reason" value="Skipped from floor dashboard"><button>Skip</button>
+        </form>
+      {% endif %}
+      {% if can_manage and task.state == "completed" and task.requires_verification %}
+        <form method="post" action="{% url 'task_action' task.id 'verify' %}">{% csrf_token %}<button class="primary">Verify</button></form>
+      {% endif %}
+    </div>
+  </div>
+</article>
