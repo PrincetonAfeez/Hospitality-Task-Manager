@@ -1,15 +1,31 @@
 from __future__ import annotations
 
+from functools import wraps
+
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import Http404, HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
-from .enums import CapabilityTier, EvidenceKind
-from .forms import EightySixForm, EvidenceForm, IncidentForm, ManagerLogForm
+from .enums import SHIFT_TRANSITIONS, CapabilityTier, EvidenceKind
+from .forms import (
+    EightySixForm,
+    EvidenceForm,
+    IncidentForm,
+    ManagerLogForm,
+    ReasonForm,
+    ShiftActionForm,
+)
 from .models import DomainError, Location, ManagerLogEntry, Shift, TaskInstance
-from .policies import InsufficientTier, NotAMember, accessible_locations, require_member, require_tier
+from .policies import (
+    InsufficientTier,
+    NotAMember,
+    accessible_locations,
+    require_member,
+    require_tier,
+)
 from .selectors import current_shift_for, dashboard_context
 from .services import (
     attach_evidence,
@@ -18,11 +34,32 @@ from .services import (
     create_or_update_86,
     freeze_handoff_packet,
     log_incident,
+    mark_notifications_read,
+    queue_handoff_dispatch,
+    reject_task_evidence,
+    reopen_task,
+    resolve_log_entry,
     skip_task,
     start_task,
     transition_shift,
     verify_task,
 )
+
+#: Minimum tier per shift action. Anything absent from SHIFT_TRANSITIONS is not
+#: dispatchable at all; anything absent here defaults to MANAGER rather than
+#: silently falling back to STAFF.
+SHIFT_ACTION_TIERS = {
+    "start_opening": CapabilityTier.STAFF,
+    "open_service": CapabilityTier.MANAGER,
+    "force_open": CapabilityTier.MANAGER,
+    "start_closing": CapabilityTier.MANAGER,
+    "close_out": CapabilityTier.MANAGER,
+    "force_close": CapabilityTier.MANAGER,
+    "hand_off": CapabilityTier.MANAGER,
+    "cancel": CapabilityTier.MANAGER,
+}
+
+TASK_ACTIONS = {"start", "complete", "verify", "skip", "reopen", "reject_evidence"}
 
 
 def _active_location(user, location_id=None):
@@ -33,20 +70,44 @@ def _active_location(user, location_id=None):
 
 
 def _guard_domain_errors(view_func):
+    @wraps(view_func)
     def wrapped(request: HttpRequest, *args, **kwargs):
         try:
             return view_func(request, *args, **kwargs)
-        except Location.DoesNotExist as exc:
+        except (Location.DoesNotExist, NotAMember) as exc:
+            # 404 rather than 403: a non-member must not learn the tenant exists.
             raise Http404 from exc
-        except NotAMember as exc:
-            raise Http404 from exc
-        except InsufficientTier:
-            messages.error(request, "You do not have permission for that action.")
-        except DomainError as exc:
-            messages.error(request, str(exc))
-        return redirect("shift_dashboard")
+        except InsufficientTier as exc:
+            # A real 403. Previously this was swallowed into a redirect, so an
+            # authorization failure was indistinguishable from success.
+            raise PermissionDenied(str(exc) or "You do not have permission for that action.") from exc
+        except (DomainError, ValidationError) as exc:
+            messages.error(request, _error_text(exc))
+            return _redirect_back(request)
 
     return wrapped
+
+
+def _error_text(exc) -> str:
+    if isinstance(exc, ValidationError):
+        return "; ".join(exc.messages)
+    return str(exc)
+
+
+def _redirect_back(request: HttpRequest):
+    location_id = request.POST.get("location_id") or request.GET.get("location_id")
+    if location_id:
+        return redirect("shift_dashboard_location", location_id=location_id)
+    return redirect("shift_dashboard")
+
+
+def _dashboard_response(request: HttpRequest, context) -> HttpResponse:
+    template = (
+        "shifts/partials/dashboard_main.html"
+        if getattr(request, "htmx", False)
+        else "shifts/dashboard.html"
+    )
+    return render(request, template, context)
 
 
 @login_required
@@ -66,20 +127,27 @@ def shift_dashboard(request: HttpRequest, location_id=None) -> HttpResponse:
             "eighty_six_form": EightySixForm(location=location),
             "incident_form": IncidentForm(),
             "evidence_form": EvidenceForm(initial={"kind": EvidenceKind.TEXT}),
+            "shift_transitions": SHIFT_TRANSITIONS,
         }
     )
-    template = "shifts/partials/dashboard_main.html" if request.headers.get("HX-Request") else "shifts/dashboard.html"
-    return render(request, template, context)
+    return _dashboard_response(request, context)
 
 
 @login_required
 @require_POST
 @_guard_domain_errors
 def shift_action(request: HttpRequest, shift_id: int, action: str) -> HttpResponse:
-    shift = get_object_or_404(Shift, pk=shift_id)
-    minimum = CapabilityTier.MANAGER if action in {"open_service", "force_open", "start_closing", "close_out", "force_close"} else CapabilityTier.STAFF
-    require_tier(request.user, shift.location, minimum)
-    transition_shift(shift, action, actor=request.user, reason=request.POST.get("reason", ""))
+    # The action arrives from a URL segment. Only known transitions may be
+    # dispatched; getattr(shift, action) previously reached any public method.
+    if action not in SHIFT_TRANSITIONS:
+        raise Http404
+    shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
+    require_tier(request.user, shift.location, SHIFT_ACTION_TIERS.get(action, CapabilityTier.MANAGER))
+    form = ShiftActionForm(request.POST, requires_reason=SHIFT_TRANSITIONS[action])
+    if not form.is_valid():
+        messages.error(request, "A reason is required for that action.")
+        return redirect("shift_dashboard_location", location_id=shift.location_id)
+    transition_shift(shift, action, actor=request.user, reason=form.cleaned_data["reason"])
     return redirect("shift_dashboard_location", location_id=shift.location_id)
 
 
@@ -87,39 +155,58 @@ def shift_action(request: HttpRequest, shift_id: int, action: str) -> HttpRespon
 @require_POST
 @_guard_domain_errors
 def task_action(request: HttpRequest, task_id: int, action: str) -> HttpResponse:
-    task = get_object_or_404(TaskInstance, pk=task_id)
+    if action not in TASK_ACTIONS:
+        raise Http404
+    task = get_object_or_404(TaskInstance.objects.select_related("location"), pk=task_id)
     require_member(request.user, task.location)
+
     if action == "start":
         start_task(task, actor=request.user)
     elif action == "complete":
-        if request.POST.get("kind"):
-            attach_evidence(
-                organization=task.organization,
-                location=task.location,
-                actor=request.user,
-                task=task,
-                kind=request.POST["kind"],
-                text_value=request.POST.get("text_value", ""),
-                numeric_value=request.POST.get("numeric_value") or None,
-                file=request.FILES.get("file"),
-                captured_offline=bool(request.POST.get("captured_offline")),
-            )
+        _attach_inline_evidence(request, task)
         complete_task(task, actor=request.user)
     elif action == "verify":
-        require_tier(request.user, task.location, CapabilityTier.MANAGER)
         verify_task(task, actor=request.user)
-    elif action == "skip":
-        skip_task(task, request.POST.get("reason", "No reason provided"), actor=request.user)
-    else:
-        raise Http404
+    elif action in {"skip", "reopen", "reject_evidence"}:
+        form = ReasonForm(request.POST)
+        if not form.is_valid():
+            messages.error(request, "A reason is required for that action.")
+            return redirect("shift_dashboard_location", location_id=task.location_id)
+        reason = form.cleaned_data["reason"]
+        if action == "skip":
+            skip_task(task, reason, actor=request.user)
+        elif action == "reopen":
+            reopen_task(task, reason, actor=request.user)
+        else:
+            reject_task_evidence(task, reason, actor=request.user)
     return redirect("shift_dashboard_location", location_id=task.location_id)
+
+
+def _attach_inline_evidence(request: HttpRequest, task: TaskInstance) -> None:
+    kind = request.POST.get("kind")
+    if not kind:
+        return
+    if kind not in EvidenceKind.values:
+        raise DomainError("Unknown evidence kind.")
+    attach_evidence(
+        organization=task.organization,
+        location=task.location,
+        actor=request.user,
+        task=task,
+        kind=kind,
+        text_value=request.POST.get("text_value", ""),
+        numeric_value=request.POST.get("numeric_value"),
+        file=request.FILES.get("file"),
+        captured_offline=bool(request.POST.get("captured_offline")),
+        client_idempotency_key=request.POST.get("client_idempotency_key", ""),
+    )
 
 
 @login_required
 @require_POST
 @_guard_domain_errors
 def create_log(request: HttpRequest, shift_id: int) -> HttpResponse:
-    shift = get_object_or_404(Shift, pk=shift_id)
+    shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
     require_member(request.user, shift.location)
     form = ManagerLogForm(request.POST)
     if form.is_valid():
@@ -140,10 +227,8 @@ def create_log(request: HttpRequest, shift_id: int) -> HttpResponse:
 @require_POST
 @_guard_domain_errors
 def resolve_log(request: HttpRequest, entry_id: int) -> HttpResponse:
-    entry = get_object_or_404(ManagerLogEntry, pk=entry_id)
-    require_tier(request.user, entry.location, CapabilityTier.MANAGER)
-    entry.resolve(actor=request.user)
-    entry.save()
+    entry = get_object_or_404(ManagerLogEntry.objects.select_related("location"), pk=entry_id)
+    resolve_log_entry(entry, actor=request.user)
     return redirect("shift_dashboard_location", location_id=entry.location_id)
 
 
@@ -151,7 +236,7 @@ def resolve_log(request: HttpRequest, entry_id: int) -> HttpResponse:
 @require_POST
 @_guard_domain_errors
 def update_86(request: HttpRequest, shift_id: int) -> HttpResponse:
-    shift = get_object_or_404(Shift, pk=shift_id)
+    shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
     require_member(request.user, shift.location)
     form = EightySixForm(request.POST, location=shift.location)
     if form.is_valid():
@@ -173,7 +258,7 @@ def update_86(request: HttpRequest, shift_id: int) -> HttpResponse:
 @require_POST
 @_guard_domain_errors
 def create_incident(request: HttpRequest, shift_id: int) -> HttpResponse:
-    shift = get_object_or_404(Shift, pk=shift_id)
+    shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
     require_member(request.user, shift.location)
     form = IncidentForm(request.POST)
     if form.is_valid():
@@ -193,9 +278,50 @@ def create_incident(request: HttpRequest, shift_id: int) -> HttpResponse:
 @login_required
 @_guard_domain_errors
 def handoff_preview(request: HttpRequest, shift_id: int) -> HttpResponse:
-    shift = get_object_or_404(Shift, pk=shift_id)
+    shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
     require_tier(request.user, shift.location, CapabilityTier.MANAGER)
     packet = getattr(shift, "handoff_packet", None)
-    if packet is None and request.method == "POST":
-        packet = freeze_handoff_packet(shift, actor=request.user)
     return render(request, "shifts/handoff.html", {"shift": shift, "packet": packet})
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def freeze_handoff(request: HttpRequest, shift_id: int) -> HttpResponse:
+    """Freeze the packet.
+
+    This used to live inside handoff_preview behind `request.method == "POST"`,
+    but the dashboard only ever linked to it with an <a href>, so the packet
+    could never actually be created.
+    """
+    shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
+    require_tier(request.user, shift.location, CapabilityTier.MANAGER)
+    freeze_handoff_packet(shift, actor=request.user)
+    messages.success(request, "Handoff packet frozen.")
+    return redirect("handoff_preview", shift_id=shift.pk)
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def send_handoff(request: HttpRequest, shift_id: int) -> HttpResponse:
+    shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
+    require_tier(request.user, shift.location, CapabilityTier.MANAGER)
+    packet = getattr(shift, "handoff_packet", None)
+    if packet is None:
+        raise DomainError("Freeze the handoff packet before sending it.")
+    recipient = (request.POST.get("recipient") or "").strip()
+    if not recipient:
+        raise DomainError("A recipient is required.")
+    queue_handoff_dispatch(packet=packet, recipient=recipient, channel="email", actor=request.user)
+    messages.success(request, f"Handoff queued for {recipient}.")
+    return redirect("handoff_preview", shift_id=shift.pk)
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def read_notifications(request: HttpRequest, location_id: int) -> HttpResponse:
+    location = get_object_or_404(accessible_locations(request.user), pk=location_id)
+    mark_notifications_read(request.user, location=location)
+    return redirect("shift_dashboard_location", location_id=location.pk)

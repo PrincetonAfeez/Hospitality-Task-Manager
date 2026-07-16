@@ -3,19 +3,42 @@
     <div>
       <p class="eyebrow">{{ location.name }}</p>
       <h1>{{ shift.get_kind_display }} · {{ shift.business_date }}</h1>
-      <p class="subtle">{{ shift.get_state_display }} · {{ task_counts.done }}/{{ task_counts.total }} done · {{ unread_count }} unread</p>
+      <p class="subtle">
+        {{ shift.get_state_display }} · {{ task_counts.done }}/{{ task_counts.total }} done ·
+        {% if unread_count %}
+          <form method="post" action="{% url 'read_notifications' location.id %}" class="inline-form">
+            {% csrf_token %}<button class="linklike">{{ unread_count }} unread</button>
+          </form>
+        {% else %}0 unread{% endif %}
+      </p>
     </div>
     <div class="state-actions">
       {% if shift.state == "scheduled" %}
         <form method="post" action="{% url 'shift_action' shift.id 'start_opening' %}">{% csrf_token %}<button class="primary">Open</button></form>
       {% elif shift.state == "opening" and can_manage %}
         <form method="post" action="{% url 'shift_action' shift.id 'open_service' %}">{% csrf_token %}<button class="primary">Run</button></form>
-        <form method="post" action="{% url 'shift_action' shift.id 'force_open' %}">{% csrf_token %}<input type="hidden" name="reason" value="Manager override from dashboard"><button>Force</button></form>
+        {# Force overrides now capture a real typed reason. The hidden constant
+           this replaced put the same sentence in the audit trail every time. #}
+        <details class="evidence-details">
+          <summary class="button">Force</summary>
+          <form method="post" action="{% url 'shift_action' shift.id 'force_open' %}" class="evidence-form">
+            {% csrf_token %}
+            <input class="field" name="reason" required minlength="3" placeholder="Why open with work outstanding?">
+            <button>Confirm force open</button>
+          </form>
+        </details>
       {% elif shift.state == "open" and can_manage %}
         <form method="post" action="{% url 'shift_action' shift.id 'start_closing' %}">{% csrf_token %}<button class="primary">Close</button></form>
       {% elif shift.state == "closing" and can_manage %}
         <form method="post" action="{% url 'shift_action' shift.id 'close_out' %}">{% csrf_token %}<button class="primary">Finish</button></form>
-        <form method="post" action="{% url 'shift_action' shift.id 'force_close' %}">{% csrf_token %}<input type="hidden" name="reason" value="Manager override from dashboard"><button>Force</button></form>
+        <details class="evidence-details">
+          <summary class="button">Force</summary>
+          <form method="post" action="{% url 'shift_action' shift.id 'force_close' %}" class="evidence-form">
+            {% csrf_token %}
+            <input class="field" name="reason" required minlength="3" placeholder="Why close with work outstanding?">
+            <button>Confirm force close</button>
+          </form>
+        </details>
       {% elif shift.state == "closed" and can_manage %}
         <a class="button primary" href="{% url 'handoff_preview' shift.id %}">Handoff</a>
       {% endif %}

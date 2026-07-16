@@ -26,6 +26,48 @@ class ShiftState(models.TextChoices):
     CANCELLED = "cancelled", "Cancelled"
 
 
+#: Shift states that are finished; excluded from "what is happening now".
+TERMINAL_SHIFT_STATES = (
+    ShiftState.CLOSED,
+    ShiftState.HANDED_OFF,
+    ShiftState.CANCELLED,
+)
+
+#: Shift states whose tasks are still actionable, so the overdue sweep and
+#: escalations should consider them.
+ACTIVE_SHIFT_STATES = (
+    ShiftState.SCHEDULED,
+    ShiftState.OPENING,
+    ShiftState.OPEN,
+    ShiftState.CLOSING,
+)
+
+#: Actions callable through the shift transition endpoint, mapped to whether
+#: they require an operator-supplied reason. Anything absent is not dispatchable.
+SHIFT_TRANSITIONS = {
+    "start_opening": False,
+    "open_service": False,
+    "force_open": True,
+    "start_closing": False,
+    "close_out": False,
+    "force_close": True,
+    "hand_off": False,
+    "cancel": True,
+}
+
+
+class TaskPhase(models.TextChoices):
+    """The shift phases a checklist item can belong to.
+
+    Deliberately narrower than ShiftState: "scheduled", "cancelled" and
+    "handed_off" are lifecycle states, not phases work can be filed under.
+    """
+
+    OPENING = "opening", "Opening"
+    OPEN = "open", "Service"
+    CLOSING = "closing", "Closing"
+
+
 class TaskState(models.TextChoices):
     PENDING = "pending", "Pending"
     IN_PROGRESS = "in_progress", "In progress"
@@ -33,6 +75,7 @@ class TaskState(models.TextChoices):
         "completion_pending_evidence",
         "Completion pending evidence",
     )
+    EVIDENCE_REJECTED = "evidence_rejected", "Evidence rejected"
     COMPLETED = "completed", "Completed"
     VERIFIED = "verified", "Verified"
     OVERDUE = "overdue", "Overdue"
@@ -40,10 +83,22 @@ class TaskState(models.TextChoices):
     REOPENED = "reopened", "Reopened"
 
 
+#: States that count as "resolved" for progress display. Skipping resolves a
+#: task for reporting purposes but deliberately does NOT satisfy a phase gate.
 DONE_TASK_STATES = (
     TaskState.COMPLETED,
     TaskState.VERIFIED,
     TaskState.SKIPPED,
+)
+
+#: States a task may still move out of; used to scope the overdue sweep.
+LIVE_TASK_STATES = (
+    TaskState.PENDING,
+    TaskState.IN_PROGRESS,
+    TaskState.OVERDUE,
+    TaskState.REOPENED,
+    TaskState.COMPLETION_PENDING_EVIDENCE,
+    TaskState.EVIDENCE_REJECTED,
 )
 
 
@@ -142,6 +197,7 @@ class AuditVerb(models.TextChoices):
     SHIFT_CLOSING = "shift.closing", "Shift closing started"
     SHIFT_CLOSED = "shift.closed", "Shift closed"
     SHIFT_FORCE_CLOSED = "shift.force_closed", "Shift force-closed"
+    SHIFT_HANDED_OFF = "shift.handed_off", "Shift handed off"
     SHIFT_CANCELLED = "shift.cancelled", "Shift cancelled"
     HANDOFF_SNAPSHOT = "handoff.snapshot", "Handoff snapshot created"
     TASK_GENERATED = "task.generated", "Task generated"
@@ -153,13 +209,29 @@ class AuditVerb(models.TextChoices):
     TASK_VERIFIED = "task.verified", "Task verified"
     TASK_REOPENED = "task.reopened", "Task reopened"
     EVIDENCE_UPLOADED = "evidence.uploaded", "Evidence uploaded"
+    EVIDENCE_REJECTED = "evidence.rejected", "Evidence rejected"
     LOG_CREATED = "log.created", "Manager log created"
+    LOG_UPDATED = "log.updated", "Manager log updated"
     LOG_RESOLVED = "log.resolved", "Manager log resolved"
     EIGHTY_SIX_UPDATED = "86.updated", "86 board updated"
     INCIDENT_LOGGED = "incident.logged", "Incident logged"
+    INCIDENT_RESOLVED = "incident.resolved", "Incident resolved"
     RECOVERY_RECORDED = "recovery.recorded", "Recovery recorded"
     STANDARD_MISSED = "standard.missed", "Service standard missed"
+    TIMING_RECORDED = "timing.recorded", "Timing check recorded"
+    SHIFT_SCHEDULED = "shift.scheduled", "Shift scheduled from rule"
+    HANDOFF_DISPATCHED = "handoff.dispatched", "Handoff dispatched"
+    NOTIFICATION_READ = "notification.read", "Notification read"
+    ESCALATION_FIRED = "escalation.fired", "Escalation fired"
+    TOKEN_ISSUED = "token.issued", "API token issued"
     TOKEN_REVOKED = "token.revoked", "API token revoked"
+    TOKEN_USED = "token.used", "API token used"
+    IMPORT_RUN = "import.run", "Import run"
+    EXPORT_RUN = "export.run", "Export run"
+    TEMPLATE_IMPORTED = "template.imported", "Library template imported"
+    INTEGRATION_CONFIGURED = "integration.configured", "Integration configured"
+    RETENTION_APPLIED = "retention.applied", "Retention policy applied"
+    SUPPORT_ACTION = "support.action", "Support action taken"
 
 
 class ConflictKind(models.TextChoices):
@@ -173,3 +245,53 @@ class OutboxState(models.TextChoices):
     PROCESSING = "processing", "Processing"
     SENT = "sent", "Sent"
     FAILED = "failed", "Failed"
+
+
+class RunState(models.TextChoices):
+    """Lifecycle shared by import, export and dispatch runs."""
+
+    PENDING = "pending", "Pending"
+    RUNNING = "running", "Running"
+    SUCCEEDED = "succeeded", "Succeeded"
+    FAILED = "failed", "Failed"
+
+
+class EscalationTarget(models.TextChoices):
+    OVERDUE_TASK = "overdue_task", "Overdue task"
+    OPEN_INCIDENT = "open_incident", "Open incident"
+    UNVERIFIED_TASK = "unverified_task", "Task awaiting verification"
+    EIGHTY_SIX_ITEM = "eighty_six_item", "86'd item"
+
+
+class IntegrationStatus(models.TextChoices):
+    CONFIGURED = "configured", "Configured"
+    CONNECTED = "connected", "Connected"
+    ERROR = "error", "Error"
+    DISABLED = "disabled", "Disabled"
+
+
+class ImportSource(models.TextChoices):
+    POS_SALES = "pos_sales", "POS sales"
+    STAFF_ROSTER = "staff_roster", "Staff roster"
+    RESERVATIONS = "reservations", "Reservations"
+    CHECKLIST_CSV = "checklist_csv", "Checklist CSV"
+
+
+class ExportKind(models.TextChoices):
+    AUDIT_TRAIL = "audit_trail", "Audit trail"
+    TEMPERATURE_LOG = "temperature_log", "Temperature log"
+    SHIFT_SUMMARY = "shift_summary", "Shift summary"
+    INCIDENT_REPORT = "incident_report", "Incident report"
+
+
+class DispatchChannel(models.TextChoices):
+    EMAIL = "email", "Email"
+    WEBHOOK = "webhook", "Webhook"
+
+
+class ApiScope(models.TextChoices):
+    READ_TASKS = "tasks:read", "Read tasks"
+    WRITE_TASKS = "tasks:write", "Write tasks"
+    READ_LOG = "log:read", "Read manager log"
+    WRITE_LOG = "log:write", "Write manager log"
+    READ_EXPORTS = "exports:read", "Read exports"

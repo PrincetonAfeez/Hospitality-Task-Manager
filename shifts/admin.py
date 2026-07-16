@@ -1,20 +1,178 @@
+"""Admin, scoped to the tenants the operator actually belongs to.
+
+Every model was previously registered with a bare ModelAdmin, so any user with
+is_staff could read and edit every organization's data, and the append-only
+event logs were fully editable and deletable through the UI.
+"""
 from django.contrib import admin
 
 from . import models
+from .enums import CapabilityTier
+from .models import AppendOnlyViolation
 
 
+def _owned_location_ids(request):
+    """Location ids this operator may see, or None for unrestricted."""
+    if request.user.is_superuser:
+        return None
+    return set(
+        models.Membership.objects.filter(
+            user=request.user, is_active=True, capability_tier__gte=CapabilityTier.OWNER
+        ).values_list("location_id", flat=True)
+    )
+
+
+def _owned_organization_ids(request):
+    allowed = _owned_location_ids(request)
+    if allowed is None:
+        return None
+    return set(
+        models.Location.objects.filter(id__in=allowed).values_list("organization_id", flat=True)
+    )
+
+
+class TenantScopedAdmin(admin.ModelAdmin):
+    """Restrict rows to locations the operator owns."""
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        allowed = _owned_location_ids(request)
+        if allowed is None:
+            return qs
+        return qs.filter(location_id__in=allowed)
+
+
+class OrganizationScopedAdmin(admin.ModelAdmin):
+    """For models scoped by organization rather than by location."""
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        allowed = _owned_organization_ids(request)
+        if allowed is None:
+            return qs
+        return qs.filter(organization_id__in=allowed)
+
+
+class ReadOnlyTenantAdmin(TenantScopedAdmin):
+    """Event logs: visible, never mutable from the admin."""
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(models.Organization)
+class OrganizationAdmin(admin.ModelAdmin):
+    list_display = ("name", "is_active", "created_at")
+    list_filter = ("is_active",)
+    search_fields = ("name", "billing_reference")
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        allowed = _owned_organization_ids(request)
+        if allowed is None:
+            return qs
+        return qs.filter(id__in=allowed)
+
+
+@admin.register(models.Location)
+class LocationAdmin(admin.ModelAdmin):
+    list_display = ("name", "organization", "timezone", "is_active")
+    list_filter = ("is_active", "timezone")
+    search_fields = ("name",)
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        allowed = _owned_location_ids(request)
+        if allowed is None:
+            return qs
+        return qs.filter(id__in=allowed)
+
+
+@admin.register(models.Shift)
+class ShiftAdmin(TenantScopedAdmin):
+    list_display = ("business_date", "location", "kind", "state", "manager")
+    list_filter = ("state", "kind")
+    date_hierarchy = "business_date"
+    raw_id_fields = ("manager", "template")
+
+
+@admin.register(models.TaskInstance)
+class TaskInstanceAdmin(TenantScopedAdmin):
+    list_display = ("title", "location", "phase", "state", "due_at", "blocks_phase_exit")
+    list_filter = ("state", "phase", "blocks_phase_exit", "requires_verification")
+    search_fields = ("title",)
+    raw_id_fields = ("shift", "template_item", "assignee", "completed_by", "verified_by")
+
+
+@admin.register(models.EvidenceArtifact)
+class EvidenceArtifactAdmin(TenantScopedAdmin):
+    list_display = ("kind", "status", "location", "received_at", "captured_offline")
+    list_filter = ("kind", "status", "captured_offline")
+    raw_id_fields = ("task", "log_entry", "created_by")
+
+
+@admin.register(models.ApiToken)
+class ApiTokenAdmin(TenantScopedAdmin):
+    list_display = ("name", "location", "prefix", "is_active", "last_used_at", "expires_at")
+    # The digest must never be editable, and there is no plaintext to show.
+    readonly_fields = ("secret_hash", "prefix", "last_used_at", "last_used_ip")
+    raw_id_fields = ("owner",)
+
+
+@admin.register(models.AuditEvent)
+class AuditEventAdmin(ReadOnlyTenantAdmin):
+    list_display = ("created_at", "verb", "actor", "target_type", "target_id", "location")
+    list_filter = ("verb",)
+    search_fields = ("target_id", "target_type")
+    date_hierarchy = "created_at"
+
+    def delete_queryset(self, request, queryset):
+        raise AppendOnlyViolation("AuditEvent is append-only.")
+
+
+@admin.register(models.DomainEvent)
+class DomainEventAdmin(ReadOnlyTenantAdmin):
+    list_display = ("created_at", "event_type", "target_type", "target_id", "location")
+    list_filter = ("event_type",)
+
+
+@admin.register(models.OutboxEvent)
+class OutboxEventAdmin(OrganizationScopedAdmin):
+    list_display = ("created_at", "event_type", "state", "attempts", "next_attempt_at")
+    list_filter = ("state", "event_type")
+    readonly_fields = ("payload",)
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(models.IntegrationConnection)
+class IntegrationConnectionAdmin(TenantScopedAdmin):
+    list_display = ("provider", "location", "status", "last_synced_at")
+    list_filter = ("status", "provider")
+    # Secrets are never rendered into an editable form.
+    exclude = ("encrypted_secrets",)
+
+
+@admin.register(models.SupportAction)
+class SupportActionAdmin(ReadOnlyTenantAdmin):
+    list_display = ("created_at", "action", "actor", "location")
+    search_fields = ("action", "reason")
+
+
+# Location-scoped models that need no bespoke configuration.
 for model in [
-    models.Organization,
-    models.Location,
     models.Station,
     models.Membership,
     models.ShiftTemplate,
     models.ChecklistTemplate,
-    models.TemplateItem,
     models.RecurringRule,
-    models.Shift,
-    models.TaskInstance,
-    models.EvidenceArtifact,
     models.ManagerLogEntry,
     models.EightySixItem,
     models.AvailabilityEvent,
@@ -29,18 +187,18 @@ for model in [
     models.NotificationPolicy,
     models.EscalationRule,
     models.EscalationOccurrence,
-    models.ApiToken,
-    models.IntegrationConnection,
     models.ImportRun,
     models.ExportRun,
-    models.ChecklistLibrary,
-    models.LibraryTemplateVersion,
     models.TemplateImport,
-    models.SupportAction,
     models.DataRetentionPolicy,
     models.OfflineReplayConflict,
-    models.AuditEvent,
-    models.DomainEvent,
-    models.OutboxEvent,
 ]:
-    admin.site.register(model)
+    admin.site.register(model, TenantScopedAdmin)
+
+# Organization-scoped models (no location FK).
+for model in [
+    models.TemplateItem,
+    models.ChecklistLibrary,
+    models.LibraryTemplateVersion,
+]:
+    admin.site.register(model, OrganizationScopedAdmin)

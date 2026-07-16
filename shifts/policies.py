@@ -1,6 +1,8 @@
 """Contextual authorization for web, API, and background-assisted workflows."""
 from __future__ import annotations
 
+from django.core.exceptions import PermissionDenied
+
 from .enums import CapabilityTier
 from .models import Location, Membership, Station
 
@@ -9,23 +11,49 @@ class NotAMember(Exception):
     """Map to 404 in request handlers to avoid tenant existence leakage."""
 
 
-class InsufficientTier(Exception):
-    """Map to 403 when membership exists but the action is too privileged."""
+class InsufficientTier(PermissionDenied):
+    """Map to 403 when membership exists but the action is too privileged.
+
+    Subclasses PermissionDenied so an unhandled escape still yields 403 rather
+    than a 500 from any layer that forgets to translate it.
+    """
 
 
 def membership_for(user, location: Location) -> Membership | None:
     if not getattr(user, "is_authenticated", False):
         return None
-    return (
-        Membership.objects.filter(user=user, location=location, is_active=True)
+    cache = getattr(user, "_membership_cache", None)
+    if cache is None:
+        cache = user._membership_cache = {}
+    if location.pk in cache:
+        return cache[location.pk]
+    membership = (
+        Membership.objects.filter(
+            user=user,
+            location=location,
+            is_active=True,
+            # An offboarded tenant must lose access; is_active existed on both
+            # Location and Organization but was never consulted.
+            location__is_active=True,
+            location__organization__is_active=True,
+        )
         .select_related("location", "organization")
         .prefetch_related("stations")
         .first()
     )
+    cache[location.pk] = membership
+    return membership
 
 
 def accessible_locations(user):
-    return Location.objects.filter(memberships__user=user, memberships__is_active=True).distinct()
+    if not getattr(user, "is_authenticated", False):
+        return Location.objects.none()
+    return Location.objects.filter(
+        memberships__user=user,
+        memberships__is_active=True,
+        is_active=True,
+        organization__is_active=True,
+    ).distinct()
 
 
 def require_member(user, location: Location) -> Membership:
@@ -38,7 +66,9 @@ def require_member(user, location: Location) -> Membership:
 def require_tier(user, location: Location, minimum: int) -> Membership:
     membership = require_member(user, location)
     if membership.capability_tier < minimum:
-        raise InsufficientTier()
+        raise InsufficientTier(
+            f"This action requires {CapabilityTier(minimum).label} or above."
+        )
     return membership
 
 
@@ -56,14 +86,14 @@ def station_ids_for(user, location: Location) -> set[int]:
     membership = membership_for(user, location)
     if membership is None:
         return set()
-    return set(membership.stations.values_list("id", flat=True))
+    return {station.id for station in membership.stations.all()}
 
 
 def can_see_task(user, task) -> bool:
     membership = require_member(user, task.location)
     if membership.capability_tier >= CapabilityTier.MANAGER:
         return True
-    task_station_ids = set(task.stations.values_list("id", flat=True))
+    task_station_ids = {station.id for station in task.stations.all()}
     return not task_station_ids or bool(task_station_ids & station_ids_for(user, task.location))
 
 

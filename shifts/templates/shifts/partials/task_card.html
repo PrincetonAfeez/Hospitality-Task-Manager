@@ -1,4 +1,4 @@
-<article class="task-card task-{{ task.state }}">
+<article class="task-card task-{{ task.state }}" id="task-{{ task.id }}">
   <div class="task-main">
     <div>
       <p class="eyebrow">{{ task.get_phase_display }}{% if task.due_at %} · due {{ task.due_at|time:"g:i A" }}{% endif %}</p>
@@ -8,17 +8,30 @@
         <span>{{ task.get_state_display }}</span>
         {% if task.evidence_kinds %}<span>Evidence</span>{% endif %}
         {% if task.requires_verification %}<span>Verify</span>{% endif %}
+        {% if task.blocks_phase_exit %}<span class="chip-blocking">Blocks exit</span>{% endif %}
       </div>
+      {% if task.state == "completion_pending_evidence" %}
+        <p class="subtle warning-text">Waiting on evidence before this counts as done.</p>
+      {% elif task.state == "evidence_rejected" %}
+        <p class="subtle warning-text">Evidence was rejected. Re-do the task and capture it again.</p>
+      {% endif %}
     </div>
     <div class="task-actions">
-      {% if task.state == "pending" or task.state == "reopened" %}
-        <form method="post" action="{% url 'task_action' task.id 'start' %}">{% csrf_token %}<button>Start</button></form>
+      {% if task.state == "pending" or task.state == "reopened" or task.state == "overdue" %}
+        <form method="post" action="{% url 'task_action' task.id 'start' %}"
+              data-offline-action="start" data-task-id="{{ task.id }}" data-location-id="{{ location.id }}">
+          {% csrf_token %}<button>Start</button>
+        </form>
       {% endif %}
-      {% if task.state == "pending" or task.state == "in_progress" or task.state == "overdue" or task.state == "reopened" %}
+
+      {% if task.state == "pending" or task.state == "in_progress" or task.state == "overdue" or task.state == "reopened" or task.state == "completion_pending_evidence" or task.state == "evidence_rejected" %}
         <details class="evidence-details">
           <summary class="button primary">Done</summary>
           <form method="post" enctype="multipart/form-data" action="{% url 'task_action' task.id 'complete' %}" class="evidence-form">
             {% csrf_token %}
+            {% if task.evidence_kinds %}
+              <p class="subtle">Required evidence: {{ task.evidence_kinds|join:", " }}</p>
+            {% endif %}
             <select name="kind" class="field">
               <option value="">No evidence</option>
               <option value="text">Text note</option>
@@ -29,16 +42,50 @@
             <input class="field" name="text_value" placeholder="Note">
             <input class="field" name="numeric_value" type="number" step="0.01" placeholder="Value">
             <input class="field" name="file" type="file" accept="image/*">
-            <label class="checkline"><input type="checkbox" name="captured_offline"> Captured offline</label>
             <button class="primary">Complete</button>
           </form>
         </details>
-        <form method="post" action="{% url 'task_action' task.id 'skip' %}">
-          {% csrf_token %}<input type="hidden" name="reason" value="Skipped from floor dashboard"><button>Skip</button>
-        </form>
+
+        {# Skipping a blocking task is a manager decision and needs a typed
+           reason; the hidden hardcoded value this replaced meant every skip in
+           the audit trail read "Skipped from floor dashboard". #}
+        {% if not task.blocks_phase_exit or can_manage %}
+          <details class="evidence-details">
+            <summary class="button">Skip</summary>
+            <form method="post" action="{% url 'task_action' task.id 'skip' %}" class="evidence-form"
+                  data-offline-action="skip" data-task-id="{{ task.id }}" data-location-id="{{ location.id }}">
+              {% csrf_token %}
+              <input class="field" name="reason" required minlength="3" placeholder="Why is this being skipped?">
+              <button>Confirm skip</button>
+            </form>
+          </details>
+        {% endif %}
       {% endif %}
+
       {% if can_manage and task.state == "completed" and task.requires_verification %}
         <form method="post" action="{% url 'task_action' task.id 'verify' %}">{% csrf_token %}<button class="primary">Verify</button></form>
+      {% endif %}
+
+      {% if can_manage and task.state == "completion_pending_evidence" %}
+        <details class="evidence-details">
+          <summary class="button">Reject</summary>
+          <form method="post" action="{% url 'task_action' task.id 'reject_evidence' %}" class="evidence-form">
+            {% csrf_token %}
+            <input class="field" name="reason" required minlength="3" placeholder="Why is the evidence rejected?">
+            <button>Confirm rejection</button>
+          </form>
+        </details>
+      {% endif %}
+
+      {% if can_manage and task.state in reopenable_states %}
+        <details class="evidence-details">
+          <summary class="button">Reopen</summary>
+          <form method="post" action="{% url 'task_action' task.id 'reopen' %}" class="evidence-form">
+            {% csrf_token %}
+            <input class="field" name="reason" required minlength="3" placeholder="Why reopen?">
+            <button>Confirm reopen</button>
+          </form>
+        </details>
       {% endif %}
     </div>
   </div>

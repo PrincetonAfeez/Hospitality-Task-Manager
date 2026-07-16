@@ -1,10 +1,20 @@
 from datetime import timedelta
 
 from django.contrib.auth import get_user_model
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, TestCase
 from django.utils import timezone
 
-from shifts.enums import CapabilityTier, EvidenceKind, Priority, ShiftKind, ShiftState, TaskState
+from shifts.business_time import business_date_for
+from shifts.enums import (
+    CapabilityTier,
+    EvidenceKind,
+    EvidenceStatus,
+    Priority,
+    ShiftKind,
+    TaskPhase,
+    TaskState,
+)
 from shifts.models import (
     ChecklistTemplate,
     Location,
@@ -24,6 +34,7 @@ from shifts.services import (
     materialize_shift_tasks,
     transition_shift,
 )
+from tests.factories import photo_upload
 
 
 class DomainWorkflowTests(TestCase):
@@ -62,7 +73,7 @@ class DomainWorkflowTests(TestCase):
             location=self.location,
             shift_template=self.shift_template,
             name="Opening",
-            phase=ShiftState.OPENING,
+            phase=TaskPhase.OPENING,
         )
         self.item = TemplateItem.objects.create(
             organization=self.org,
@@ -80,10 +91,8 @@ class DomainWorkflowTests(TestCase):
             location=self.location,
             template=self.shift_template,
             template_version=1,
-            business_date=timezone.localdate(),
+            business_date=business_date_for(now, self.location),
             kind=ShiftKind.SERVICE,
-            local_start=now,
-            local_end=now + timedelta(hours=7),
             utc_start=now,
             utc_end=now + timedelta(hours=7),
             manager=self.user,
@@ -109,10 +118,48 @@ class DomainWorkflowTests(TestCase):
             actor=self.user,
             task=task,
             kind=EvidenceKind.PHOTO,
-            text_value="Photo captured in demo",
+            file=photo_upload(),
         )
         task.refresh_from_db()
         self.assertEqual(task.state, TaskState.COMPLETED)
+
+    def test_photo_evidence_without_a_photo_does_not_satisfy_the_requirement(self):
+        """Regression: this exact call used to promote the task to COMPLETED.
+
+        attach_evidence() stamped every artifact VALIDATED without looking at
+        the payload, so declaring kind=PHOTO with a text note and no file
+        cleared a photo requirement outright.
+        """
+        materialize_shift_tasks(self.shift)
+        task = self.shift.tasks.get()
+        complete_task(task, actor=self.user)
+
+        evidence = attach_evidence(
+            organization=self.org,
+            location=self.location,
+            actor=self.user,
+            task=task,
+            kind=EvidenceKind.PHOTO,
+            text_value="Photo captured in demo",
+        )
+
+        self.assertEqual(evidence.status, EvidenceStatus.FAILED)
+        self.assertIn("requires an image file", evidence.failure_reason)
+        task.refresh_from_db()
+        self.assertEqual(task.state, TaskState.COMPLETION_PENDING_EVIDENCE)
+
+    def test_non_image_upload_is_rejected_as_photo_evidence(self):
+        materialize_shift_tasks(self.shift)
+        task = self.shift.tasks.get()
+        evidence = attach_evidence(
+            organization=self.org,
+            location=self.location,
+            actor=self.user,
+            task=task,
+            kind=EvidenceKind.PHOTO,
+            file=SimpleUploadedFile("payload.jpg", b"MZ\x90\x00 not an image", content_type="image/jpeg"),
+        )
+        self.assertEqual(evidence.status, EvidenceStatus.FAILED)
 
     def test_opening_guard_blocks_until_required_task_done(self):
         materialize_shift_tasks(self.shift)

@@ -3,6 +3,29 @@ from django import forms
 from .models import EightySixItem, EvidenceArtifact, Incident, ManagerLogEntry
 
 
+class ReasonForm(forms.Form):
+    """A real, operator-typed reason.
+
+    Skip/force/cancel previously shipped a hardcoded hidden value, so the audit
+    trail recorded the same constant string for every override.
+    """
+
+    reason = forms.CharField(
+        min_length=3,
+        max_length=240,
+        strip=True,
+        widget=forms.TextInput(attrs={"class": "field", "placeholder": "Reason (required)"}),
+    )
+
+
+class ShiftActionForm(forms.Form):
+    reason = forms.CharField(min_length=3, max_length=240, strip=True, required=False)
+
+    def __init__(self, *args, requires_reason: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["reason"].required = requires_reason
+
+
 class EvidenceForm(forms.ModelForm):
     class Meta:
         model = EvidenceArtifact

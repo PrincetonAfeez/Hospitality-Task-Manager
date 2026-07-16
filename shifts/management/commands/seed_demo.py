@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from datetime import timezone as dt_timezone
 from datetime import time, timedelta
 
 from django.contrib.auth import get_user_model
@@ -8,15 +7,24 @@ from django.core.management.base import BaseCommand
 from django.db import transaction
 from django.utils import timezone
 
-from shifts.business_time import local_datetime
-from shifts.enums import CapabilityTier, EvidenceKind, Priority, ShiftKind, ShiftState
+from shifts.business_time import business_date_for
+from shifts.enums import (
+    CapabilityTier,
+    EscalationTarget,
+    EvidenceKind,
+    Priority,
+    ShiftKind,
+    TaskPhase,
+)
 from shifts.models import (
     ChecklistTemplate,
     DataRetentionPolicy,
+    EscalationRule,
     Location,
     Membership,
     NotificationPolicy,
     Organization,
+    RecurringRule,
     ServiceStandard,
     Shift,
     ShiftTemplate,
@@ -89,7 +97,7 @@ class Command(BaseCommand):
                 shift_template=template,
                 name="Dinner Opening",
                 version=1,
-                defaults={"phase": ShiftState.OPENING},
+                defaults={"phase": TaskPhase.OPENING},
             )
             service, _ = ChecklistTemplate.objects.get_or_create(
                 organization=org,
@@ -97,7 +105,7 @@ class Command(BaseCommand):
                 shift_template=template,
                 name="Service Run",
                 version=1,
-                defaults={"phase": ShiftState.OPEN},
+                defaults={"phase": TaskPhase.OPEN},
             )
             closing, _ = ChecklistTemplate.objects.get_or_create(
                 organization=org,
@@ -105,7 +113,7 @@ class Command(BaseCommand):
                 shift_template=template,
                 name="Dinner Closing",
                 version=1,
-                defaults={"phase": ShiftState.CLOSING},
+                defaults={"phase": TaskPhase.CLOSING},
             )
 
             self._item(org, opening, "Set patio and heaters", stations["Floor"], 0, blocks=True)
@@ -117,9 +125,10 @@ class Command(BaseCommand):
             self._item(org, closing, "Break down bar wells", stations["Bar"], 435, blocks=True)
             self._item(org, closing, "Walk cooler locked", stations["Kitchen"], 450, blocks=True, evidence=[EvidenceKind.PHOTO])
 
-            today = timezone.localdate()
-            start = local_datetime(location, today, template.starts_at_local)
-            end = local_datetime(location, today, template.ends_at_local)
+            # The venue's business date, not the server's UTC date: at 18:00 in
+            # San Francisco, timezone.localdate() is already tomorrow.
+            today = business_date_for(timezone.now(), location)
+            start, end = template.window_for(today)
             shift, created = Shift.objects.get_or_create(
                 organization=org,
                 location=location,
@@ -128,10 +137,8 @@ class Command(BaseCommand):
                 defaults={
                     "template": template,
                     "template_version": template.version,
-                    "local_start": start,
-                    "local_end": end,
-                    "utc_start": start.astimezone(dt_timezone.utc),
-                    "utc_end": end.astimezone(dt_timezone.utc),
+                    "utc_start": start,
+                    "utc_end": end,
                     "manager": owner,
                 },
             )
@@ -144,6 +151,7 @@ class Command(BaseCommand):
                 organization=org,
                 location=location,
                 name="First drinks within 7 minutes",
+                version=1,
                 defaults={"threshold_seconds": 420, "station": stations["Floor"]},
             )
             NotificationPolicy.objects.get_or_create(
@@ -153,6 +161,30 @@ class Command(BaseCommand):
                 defaults={"rules": {"overdue_escalation_minutes": 15, "quiet_hours": False}},
             )
             DataRetentionPolicy.objects.get_or_create(organization=org, location=location)
+
+            # Nothing used to create Shift rows from a rule; the beat job
+            # expand_recurring_rules now materialises the next two weeks.
+            RecurringRule.objects.get_or_create(
+                organization=org,
+                location=location,
+                shift_template=template,
+                name="Dinner every day",
+                defaults={
+                    "days_of_week": [1, 2, 3, 4, 5, 6, 7],
+                    "active_from": today,
+                },
+            )
+            EscalationRule.objects.get_or_create(
+                organization=org,
+                location=location,
+                name="Overdue high-priority work",
+                defaults={
+                    "target": EscalationTarget.OVERDUE_TASK,
+                    "minimum_severity": Priority.HIGH,
+                    "threshold_minutes": 15,
+                    "quiet_hours": {"start": "02:00", "end": "08:00"},
+                },
+            )
 
             if created:
                 create_log_entry(

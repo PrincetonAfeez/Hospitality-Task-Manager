@@ -1,70 +1,138 @@
-"""Transactional write workflows for Shift OS."""
+"""Transactional write workflows for Shift OS.
+
+Every function here owns its transaction and re-reads its target under a row
+lock before mutating it. See `locked()` for the caveat about SQLite.
+"""
 from __future__ import annotations
 
+import csv
+import io
+import logging
 from datetime import timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Iterable
 
-from django.db import IntegrityError, transaction
+from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.db import transaction
+from django.db.models import Prefetch, Q
 from django.utils import timezone
 
+from .business_time import business_date_for
 from .enums import (
+    ACTIVE_SHIFT_STATES,
     AuditVerb,
+    AvailabilityState,
+    CapabilityTier,
     ConflictKind,
+    EscalationTarget,
+    EvidenceKind,
     EvidenceStatus,
+    ExportKind,
+    ImportSource,
     IncidentCategory,
+    IntegrationStatus,
+    LogCategory,
     NotificationVerb,
+    OutboxState,
     Priority,
+    ResolutionState,
+    RunState,
+    SHIFT_TRANSITIONS,
     TaskState,
 )
+from .evidence import validate_evidence
 from .models import (
+    ApiToken,
     AuditEvent,
+    ChecklistTemplate,
     DomainError,
+    DomainEvent,
     EightySixItem,
+    EscalationOccurrence,
+    EscalationRule,
     EvidenceArtifact,
+    ExportRun,
+    GuestRecoveryAction,
+    HandoffDispatch,
     HandoffPacket,
+    ImportRun,
     Incident,
+    IntegrationConnection,
+    LibraryTemplateVersion,
     ManagerLogEntry,
     Notification,
     OfflineReplayConflict,
+    OutboxEvent,
+    RecurringRule,
+    ServiceStandard,
     Shift,
+    StandardMiss,
+    SupportAction,
     TaskInstance,
+    TemplateImport,
+    TemplateItem,
+    TimingCheck,
 )
-from .policies import can_see_task
+from .policies import can_see_task, require_member, require_tier
+
+logger = logging.getLogger(__name__)
+
+
+def locked(queryset):
+    """Apply row locking where the database actually supports it.
+
+    SQLite has no row-level locks, so select_for_update() there is a silent
+    no-op rather than an error. Calling it unconditionally created the illusion
+    of serialised writes in the default local setup. Concurrency is only truly
+    guaranteed on PostgreSQL.
+    """
+    if settings.DB_SUPPORTS_ROW_LOCKING:
+        return queryset.select_for_update()
+    return queryset
+
+
+# --- Materialisation --------------------------------------------------------
 
 
 def materialize_shift_tasks(shift: Shift) -> int:
-    """Create task instances from the pinned shift template version."""
-    if not shift.template:
+    """Create task instances from the shift's pinned template version."""
+    if not shift.template_id:
         return 0
     created = 0
-    checklists = shift.template.checklists.filter(is_active=True).prefetch_related("items__stations")
+    checklists = shift.template.checklists.filter(is_active=True).prefetch_related(
+        # Filtering checklist.items inside the loop discarded a plain
+        # prefetch_related("items__stations") and re-queried per checklist.
+        Prefetch(
+            "items",
+            queryset=TemplateItem.objects.filter(is_active=True).prefetch_related("stations"),
+            to_attr="active_items",
+        )
+    )
     with transaction.atomic():
         for checklist in checklists:
-            for item in checklist.items.filter(is_active=True):
+            for item in checklist.active_items:
                 due_at = None
                 if item.due_offset_minutes is not None:
                     due_at = shift.utc_start + timedelta(minutes=item.due_offset_minutes)
-                try:
-                    task, was_created = TaskInstance.objects.get_or_create(
-                        organization=shift.organization,
-                        location=shift.location,
-                        shift=shift,
-                        template_item=item,
-                        defaults={
-                            "pinned_template_version": checklist.version,
-                            "title": item.title,
-                            "description": item.description,
-                            "phase": checklist.phase,
-                            "due_at": due_at,
-                            "evidence_kinds": item.evidence_kinds,
-                            "requires_verification": item.requires_verification,
-                            "blocks_phase_exit": item.blocks_phase_exit,
-                            "priority": item.priority,
-                            "sort_order": item.sort_order,
-                        },
-                    )
-                except IntegrityError:
-                    continue
+                task, was_created = TaskInstance.objects.get_or_create(
+                    organization=shift.organization,
+                    location=shift.location,
+                    shift=shift,
+                    template_item=item,
+                    defaults={
+                        "pinned_template_version": checklist.version,
+                        "title": item.title,
+                        "description": item.description,
+                        "phase": checklist.phase,
+                        "due_at": due_at,
+                        "evidence_kinds": item.evidence_kinds,
+                        "requires_verification": item.requires_verification,
+                        "blocks_phase_exit": item.blocks_phase_exit,
+                        "priority": item.priority,
+                        "sort_order": item.sort_order,
+                    },
+                )
                 if was_created:
                     task.stations.set(item.stations.all())
                     AuditEvent.record(task, AuditVerb.TASK_GENERATED, actor=None)
@@ -72,11 +140,71 @@ def materialize_shift_tasks(shift: Shift) -> int:
     return created
 
 
+def expand_recurring_rules(location=None, horizon_days: int | None = None, now=None) -> int:
+    """Turn RecurringRules into concrete Shifts across the horizon.
+
+    Nothing previously created Shift rows from a rule, so `materialize_upcoming`
+    only ever filled shifts somebody had made by hand.
+    """
+    now = now or timezone.now()
+    rules = RecurringRule.objects.filter(is_active=True).select_related(
+        "shift_template", "location", "organization"
+    )
+    if location is not None:
+        rules = rules.filter(location=location)
+
+    created = 0
+    for rule in rules:
+        template = rule.shift_template
+        if not template.is_active:
+            continue
+        horizon = horizon_days or template.materialization_horizon_days
+        today = business_date_for(now, rule.location)
+        for offset in range(horizon + 1):
+            business_date = today + timedelta(days=offset)
+            if not rule.covers(business_date):
+                continue
+            start, end = template.window_for(business_date)
+            with transaction.atomic():
+                shift, was_created = Shift.objects.get_or_create(
+                    location=rule.location,
+                    business_date=business_date,
+                    kind=template.kind,
+                    defaults={
+                        "organization": rule.organization,
+                        "template": template,
+                        "template_version": template.version,
+                        "utc_start": start,
+                        "utc_end": end,
+                    },
+                )
+                if was_created:
+                    AuditEvent.record(
+                        shift, AuditVerb.SHIFT_SCHEDULED, actor=None, meta={"rule": rule.name}
+                    )
+                    created += 1
+            if was_created:
+                materialize_shift_tasks(shift)
+    return created
+
+
+# --- Shift transitions ------------------------------------------------------
+
+
 def transition_shift(shift: Shift, action: str, actor=None, reason: str = "") -> Shift:
+    """Dispatch a shift transition by name.
+
+    Only names in SHIFT_TRANSITIONS are callable. The previous getattr(shift,
+    action) allowed any public method -- including delete() and save() -- to be
+    driven straight from a URL segment.
+    """
+    if action not in SHIFT_TRANSITIONS:
+        raise DomainError(f"Unknown shift action: {action!r}.")
+    needs_reason = SHIFT_TRANSITIONS[action]
     with transaction.atomic():
-        shift = Shift.objects.select_for_update().get(pk=shift.pk)
+        shift = locked(Shift.objects.filter(pk=shift.pk)).select_related("location").get()
         method = getattr(shift, action)
-        if action in {"force_open", "force_close", "cancel"}:
+        if needs_reason:
             method(reason=reason, actor=actor)
         else:
             method(actor=actor)
@@ -84,14 +212,36 @@ def transition_shift(shift: Shift, action: str, actor=None, reason: str = "") ->
     return shift
 
 
+# --- Task workflows ---------------------------------------------------------
+
+
+def _load_task_for_write(task: TaskInstance, actor) -> TaskInstance:
+    task = (
+        locked(TaskInstance.objects.filter(pk=task.pk))
+        .select_related("location", "organization", "shift")
+        .get()
+    )
+    # Station scoping was previously enforced on complete() alone, so a staff
+    # member could start, skip or verify work belonging to another station.
+    if actor is not None and not can_see_task(actor, task):
+        raise DomainError("You cannot act on this task.")
+    return task
+
+
+def start_task(task: TaskInstance, actor=None) -> TaskInstance:
+    with transaction.atomic():
+        task = _load_task_for_write(task, actor)
+        task.start(actor=actor)
+        task.save()
+    return task
+
+
 def complete_task(task: TaskInstance, actor=None) -> TaskInstance:
     with transaction.atomic():
-        task = TaskInstance.objects.select_for_update().get(pk=task.pk)
-        if actor and not can_see_task(actor, task):
-            raise DomainError("You cannot act on this task.")
+        task = _load_task_for_write(task, actor)
         task.complete(actor=actor)
         task.save()
-        if task.requires_verification:
+        if task.requires_verification and task.state == TaskState.COMPLETED:
             notify_managers(
                 task.location,
                 NotificationVerb.VERIFICATION_REQUESTED,
@@ -102,17 +252,10 @@ def complete_task(task: TaskInstance, actor=None) -> TaskInstance:
     return task
 
 
-def start_task(task: TaskInstance, actor=None) -> TaskInstance:
-    with transaction.atomic():
-        task = TaskInstance.objects.select_for_update().get(pk=task.pk)
-        task.start(actor=actor)
-        task.save()
-    return task
-
-
 def verify_task(task: TaskInstance, actor=None) -> TaskInstance:
     with transaction.atomic():
-        task = TaskInstance.objects.select_for_update().get(pk=task.pk)
+        task = _load_task_for_write(task, actor)
+        require_tier(actor, task.location, CapabilityTier.MANAGER)
         task.verify(actor=actor)
         task.save()
     return task
@@ -120,7 +263,11 @@ def verify_task(task: TaskInstance, actor=None) -> TaskInstance:
 
 def skip_task(task: TaskInstance, reason: str, actor=None) -> TaskInstance:
     with transaction.atomic():
-        task = TaskInstance.objects.select_for_update().get(pk=task.pk)
+        task = _load_task_for_write(task, actor)
+        # Skipping a blocking task is a manager decision: it removes work that
+        # the phase gate exists to guarantee.
+        if task.blocks_phase_exit:
+            require_tier(actor, task.location, CapabilityTier.MANAGER)
         task.skip(reason=reason, actor=actor)
         task.save()
         notify_managers(
@@ -133,10 +280,56 @@ def skip_task(task: TaskInstance, reason: str, actor=None) -> TaskInstance:
     return task
 
 
+def reopen_task(task: TaskInstance, reason: str, actor=None) -> TaskInstance:
+    with transaction.atomic():
+        task = _load_task_for_write(task, actor)
+        require_tier(actor, task.location, CapabilityTier.MANAGER)
+        task.reopen(reason=reason, actor=actor)
+        task.save()
+    return task
+
+
+def reject_task_evidence(task: TaskInstance, reason: str, actor=None) -> TaskInstance:
+    """Bounce a contingent completion back to the floor.
+
+    Without this, a task whose evidence never validated sat in
+    completion_pending_evidence forever: complete/reopen/skip/start were all
+    illegal from that state.
+    """
+    with transaction.atomic():
+        task = _load_task_for_write(task, actor)
+        require_tier(actor, task.location, CapabilityTier.MANAGER)
+        for artifact in task.evidence.filter(status=EvidenceStatus.VALIDATED):
+            artifact.reject(reason, actor=actor)
+            artifact.save()
+        task.reject_evidence(reason=reason, actor=actor)
+        task.save()
+    return task
+
+
+# --- Evidence ---------------------------------------------------------------
+
+
+def _coerce_numeric(value):
+    """Empty means absent; zero does not.
+
+    `numeric_value or None` silently discarded a reading of 0 -- a legitimate
+    temperature or count.
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, Decimal):
+        return value
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise DomainError(f"{value!r} is not a valid numeric reading.") from exc
+
+
 def attach_evidence(
     *,
     location,
-    organization,
+    organization=None,
     actor,
     task: TaskInstance | None = None,
     log_entry: ManagerLogEntry | None = None,
@@ -148,36 +341,65 @@ def attach_evidence(
     captured_offline: bool = False,
     client_idempotency_key: str = "",
 ) -> EvidenceArtifact:
-    status = EvidenceStatus.VALIDATED
-    if file and getattr(file, "size", 0) == 0:
-        status = EvidenceStatus.FAILED
+    if task is None and log_entry is None:
+        raise DomainError("Evidence must attach to a task or a log entry.")
+    if kind not in EvidenceKind.values:
+        raise DomainError(f"Unknown evidence kind: {kind!r}.")
+    if kind == EvidenceKind.SIGN_OFF:
+        require_tier(actor, location, CapabilityTier.MANAGER)
+
+    numeric_value = _coerce_numeric(numeric_value)
+    check = validate_evidence(
+        kind=kind, file=file, numeric_value=numeric_value, text_value=text_value
+    )
+
     with transaction.atomic():
+        if client_idempotency_key:
+            existing = EvidenceArtifact.objects.filter(
+                location=location, client_idempotency_key=client_idempotency_key
+            ).first()
+            if existing is not None:
+                return existing
+
         evidence = EvidenceArtifact.objects.create(
-            organization=organization,
+            organization=organization or location.organization,
             location=location,
             task=task,
             log_entry=log_entry,
             kind=kind,
-            status=status,
+            status=check.status,
+            failure_reason=check.failure_reason,
             file=file,
             text_value=text_value,
-            numeric_value=numeric_value or None,
+            numeric_value=numeric_value,
+            # captured_at is client-supplied and therefore untrusted; received_at
+            # is the server's own clock and is what provenance relies on.
             captured_at=captured_at,
             captured_offline=captured_offline,
             client_idempotency_key=client_idempotency_key,
             created_by=actor,
             byte_size=getattr(file, "size", 0) or 0,
-            content_type=getattr(file, "content_type", "") if file else "",
+            content_type=check.content_type,
         )
-        AuditEvent.record(evidence, AuditVerb.EVIDENCE_UPLOADED, actor=actor)
-        if task:
-            task = TaskInstance.objects.select_for_update().get(pk=task.pk)
+        AuditEvent.record(
+            evidence,
+            AuditVerb.EVIDENCE_UPLOADED,
+            actor=actor,
+            meta={"kind": kind, "status": check.status, "reason": check.failure_reason},
+        )
+        if task is not None and check.ok:
+            task = locked(TaskInstance.objects.filter(pk=task.pk)).get()
             task.maybe_promote_after_evidence(actor=actor)
             task.save()
     return evidence
 
 
-def create_log_entry(*, shift, actor, category, body, severity=Priority.MEDIUM, carry_forward=False):
+# --- Manager log, 86 board, incidents ---------------------------------------
+
+
+def create_log_entry(
+    *, shift, actor, category, body, severity=Priority.MEDIUM, carry_forward=False, visibility=None
+):
     with transaction.atomic():
         entry = ManagerLogEntry.objects.create(
             organization=shift.organization,
@@ -188,20 +410,41 @@ def create_log_entry(*, shift, actor, category, body, severity=Priority.MEDIUM, 
             severity=severity,
             body=body,
             carry_forward=carry_forward,
+            **({"visibility": visibility} if visibility else {}),
         )
         AuditEvent.record(entry, AuditVerb.LOG_CREATED, actor=actor)
     return entry
 
 
-def create_or_update_86(*, shift, actor, item_name: str, state: str, station=None, reason: str = "", expected_return=None):
+def resolve_log_entry(entry: ManagerLogEntry, actor=None) -> ManagerLogEntry:
+    with transaction.atomic():
+        entry = locked(ManagerLogEntry.objects.filter(pk=entry.pk)).select_related("location").get()
+        require_tier(actor, entry.location, CapabilityTier.MANAGER)
+        entry.resolve(actor=actor)
+        entry.save()
+    return entry
+
+
+def create_or_update_86(
+    *, shift, actor, item_name: str, state: str, station=None, reason: str = "", expected_return=None
+):
+    if state not in AvailabilityState.values:
+        raise DomainError(f"Unknown availability state: {state!r}.")
+    if station is not None and station.location_id != shift.location_id:
+        raise DomainError("Station belongs to a different location.")
     with transaction.atomic():
         item, _ = EightySixItem.objects.get_or_create(
-            organization=shift.organization,
             location=shift.location,
             shift=shift,
             item_name=item_name,
-            defaults={"station": station, "reason": reason, "expected_return": expected_return},
+            defaults={
+                "organization": shift.organization,
+                "station": station,
+                "reason": reason,
+                "expected_return": expected_return,
+            },
         )
+        item = locked(EightySixItem.objects.filter(pk=item.pk)).get()
         item.station = station or item.station
         item.expected_return = expected_return or item.expected_return
         item.set_state(state, actor=actor, reason=reason)
@@ -209,14 +452,22 @@ def create_or_update_86(*, shift, actor, item_name: str, state: str, station=Non
     return item
 
 
-def log_incident(*, shift, actor, category: str = IncidentCategory.GENERAL, summary: str, details: str = "", severity=Priority.MEDIUM):
+def log_incident(
+    *,
+    shift,
+    actor,
+    category: str = IncidentCategory.GENERAL,
+    summary: str,
+    details: str = "",
+    severity=Priority.MEDIUM,
+):
     with transaction.atomic():
         log_entry = ManagerLogEntry.objects.create(
             organization=shift.organization,
             location=shift.location,
             shift=shift,
             author=actor,
-            category="incident",
+            category=LogCategory.INCIDENT,
             severity=severity,
             body=summary,
             carry_forward=severity >= Priority.HIGH,
@@ -233,17 +484,105 @@ def log_incident(*, shift, actor, category: str = IncidentCategory.GENERAL, summ
             manager_log_entry=log_entry,
         )
         AuditEvent.record(incident, AuditVerb.INCIDENT_LOGGED, actor=actor)
+        DomainEvent.record(
+            incident,
+            "IncidentLogged",
+            actor=actor,
+            payload={"severity": incident.severity, "category": incident.category},
+        )
     return incident
+
+
+def resolve_incident(incident: Incident, actor=None, notes: str = "") -> Incident:
+    with transaction.atomic():
+        incident = (
+            locked(Incident.objects.filter(pk=incident.pk))
+            .select_related("location", "manager_log_entry")
+            .get()
+        )
+        require_tier(actor, incident.location, CapabilityTier.MANAGER)
+        incident.resolve(actor=actor, notes=notes)
+        incident.save()
+    return incident
+
+
+def record_recovery_action(
+    *, incident: Incident, actor, action_type: str, notes: str = "", reference: str = "", follow_up_owner=None
+) -> GuestRecoveryAction:
+    with transaction.atomic():
+        require_member(actor, incident.location)
+        action = GuestRecoveryAction.objects.create(
+            organization=incident.organization,
+            location=incident.location,
+            incident=incident,
+            action_type=action_type,
+            notes=notes,
+            comp_or_void_reference=reference,
+            follow_up_owner=follow_up_owner,
+            actor=actor,
+        )
+        AuditEvent.record(
+            action, AuditVerb.RECOVERY_RECORDED, actor=actor, meta={"type": action_type}
+        )
+    return action
+
+
+# --- Service standards ------------------------------------------------------
+
+
+def record_timing_check(
+    *, shift, actor, standard: ServiceStandard, observed_seconds: int, station=None, note: str = ""
+) -> TimingCheck:
+    """Record an observation and raise a StandardMiss when it breaches."""
+    with transaction.atomic():
+        require_member(actor, shift.location)
+        check = TimingCheck(
+            organization=shift.organization,
+            location=shift.location,
+            shift=shift,
+            standard=standard,
+            station=station or standard.station,
+            observed_seconds=observed_seconds,
+            expected_seconds=standard.threshold_seconds,
+            note=note,
+            actor=actor,
+        )
+        check.evaluate()
+        check.save()
+        AuditEvent.record(check, AuditVerb.TIMING_RECORDED, actor=actor)
+        if check.missed:
+            miss = StandardMiss.objects.create(
+                organization=shift.organization,
+                location=shift.location,
+                shift=shift,
+                standard=standard,
+                timing_check=check,
+                station=check.station,
+                over_by_seconds=observed_seconds - (check.expected_seconds or 0),
+                reason=note,
+            )
+            AuditEvent.record(miss, AuditVerb.STANDARD_MISSED, actor=actor)
+            notify_managers(
+                shift.location,
+                NotificationVerb.ESCALATED,
+                actor,
+                miss,
+                f"Standard missed: {standard.name} ({observed_seconds}s)",
+            )
+    return check
+
+
+# --- Handoff ----------------------------------------------------------------
 
 
 def freeze_handoff_packet(shift: Shift, actor=None) -> HandoffPacket:
     with transaction.atomic():
-        shift = Shift.objects.select_for_update().get(pk=shift.pk)
+        shift = locked(Shift.objects.filter(pk=shift.pk)).select_related("location").get()
         packet, _ = HandoffPacket.objects.update_or_create(
-            organization=shift.organization,
             location=shift.location,
             shift=shift,
             defaults={
+                "organization": shift.organization,
                 "snapshot": shift.build_handoff_payload(),
                 "created_by": actor,
                 "frozen_at": timezone.now(),
@@ -260,13 +599,38 @@ def freeze_handoff_packet(shift: Shift, actor=None) -> HandoffPacket:
     return packet
 
 
+def queue_handoff_dispatch(
+    *, packet: HandoffPacket, recipient: str, channel: str, actor=None
+) -> HandoffDispatch:
+    """Queue a delivery. The idempotency key makes re-queuing a no-op."""
+    key = f"{packet.pk}:{channel}:{recipient}:{packet.frozen_at.isoformat()}"
+    with transaction.atomic():
+        dispatch, created = HandoffDispatch.objects.get_or_create(
+            packet=packet,
+            idempotency_key=key,
+            defaults={
+                "organization": packet.organization,
+                "location": packet.location,
+                "channel": channel,
+                "recipient": recipient,
+            },
+        )
+    if created:
+        from .tasks import dispatch_handoff
+
+        transaction.on_commit(lambda: dispatch_handoff.delay(dispatch.pk))
+    return dispatch
+
+
+# --- Notifications ----------------------------------------------------------
+
+
 def notify_managers(location, verb: str, actor, obj, message: str) -> int:
     recipients = location.memberships.filter(
-        is_active=True, capability_tier__gte=20
+        is_active=True, capability_tier__gte=CapabilityTier.MANAGER
     ).select_related("user")
-    count = 0
-    for membership in recipients:
-        Notification.objects.create(
+    notifications = [
+        Notification(
             organization=location.organization,
             location=location,
             recipient=membership.user,
@@ -274,39 +638,618 @@ def notify_managers(location, verb: str, actor, obj, message: str) -> int:
             verb=verb,
             object_type=obj.__class__.__name__,
             object_id=str(obj.pk),
-            message=message,
+            message=message[:240],
         )
-        count += 1
-    return count
+        for membership in recipients
+    ]
+    Notification.objects.bulk_create(notifications)
+    return len(notifications)
 
 
-def sweep_overdue_tasks(now=None) -> int:
+def mark_notifications_read(user, ids: Iterable[int] | None = None, location=None) -> int:
+    """Mark a user's notifications read. Nothing could clear them before."""
+    qs = Notification.objects.filter(recipient=user, read_at__isnull=True)
+    if location is not None:
+        qs = qs.filter(location=location)
+    if ids is not None:
+        qs = qs.filter(id__in=list(ids))
+    return qs.update(read_at=timezone.now())
+
+
+# --- Sweeps -----------------------------------------------------------------
+
+
+def sweep_overdue_tasks(now=None, batch_size: int = 500) -> int:
+    """Mark due tasks overdue, ignoring shifts that are no longer running."""
     now = now or timezone.now()
-    ids: Iterable[int] = TaskInstance.objects.filter(
-        state__in=[TaskState.PENDING, TaskState.IN_PROGRESS],
-        due_at__lt=now,
-    ).values_list("id", flat=True)
     swept = 0
-    for task_id in ids:
-        with transaction.atomic():
-            task = TaskInstance.objects.select_for_update().get(pk=task_id)
-            if task.state not in [TaskState.PENDING, TaskState.IN_PROGRESS]:
-                continue
-            task.mark_overdue()
-            task.save()
-            swept += 1
+    while True:
+        ids = list(
+            TaskInstance.objects.filter(
+                state__in=[TaskState.PENDING, TaskState.IN_PROGRESS, TaskState.REOPENED],
+                due_at__lt=now,
+                # Tasks on cancelled or closed shifts are not actionable; marking
+                # them overdue only manufactured permanent noise.
+                shift__state__in=ACTIVE_SHIFT_STATES,
+            ).values_list("id", flat=True)[:batch_size]
+        )
+        if not ids:
+            break
+        for task_id in ids:
+            with transaction.atomic():
+                task = locked(TaskInstance.objects.filter(pk=task_id)).get()
+                if task.state not in (TaskState.PENDING, TaskState.IN_PROGRESS, TaskState.REOPENED):
+                    continue
+                task.mark_overdue()
+                task.save()
+                swept += 1
+        if len(ids) < batch_size:
+            break
     return swept
 
 
-def preserve_offline_conflict(*, location, organization, actor, target, idempotency_key: str, payload: dict, evidence_ids: list[int]):
+def sweep_escalations(now=None) -> int:
+    """Fire escalations for anything past its rule's threshold.
+
+    EscalationRule/EscalationOccurrence existed but nothing ever evaluated them.
+    The unique constraint on (rule, target, threshold) is what keeps this
+    idempotent across runs.
+    """
+    now = now or timezone.now()
+    fired = 0
+    rules = EscalationRule.objects.filter(is_active=True).select_related("location", "organization")
+    for rule in rules:
+        if rule.in_quiet_hours(now):
+            continue
+        cutoff = now - timedelta(minutes=rule.threshold_minutes)
+        targets = _escalation_targets(rule, cutoff)
+        for target in targets:
+            with transaction.atomic():
+                _, created = EscalationOccurrence.objects.get_or_create(
+                    rule=rule,
+                    target_type=target.__class__.__name__,
+                    target_id=str(target.pk),
+                    threshold_minutes=rule.threshold_minutes,
+                    defaults={
+                        "organization": rule.organization,
+                        "location": rule.location,
+                    },
+                )
+                if not created:
+                    continue
+                count = notify_managers(
+                    rule.location,
+                    NotificationVerb.ESCALATED,
+                    None,
+                    target,
+                    f"{rule.name}: {target}",
+                )
+                EscalationOccurrence.objects.filter(
+                    rule=rule,
+                    target_type=target.__class__.__name__,
+                    target_id=str(target.pk),
+                    threshold_minutes=rule.threshold_minutes,
+                ).update(notified_count=count)
+                AuditEvent.record(
+                    target, AuditVerb.ESCALATION_FIRED, actor=None, meta={"rule": rule.name}
+                )
+                fired += 1
+    return fired
+
+
+def _escalation_targets(rule: EscalationRule, cutoff):
+    if rule.target == EscalationTarget.OVERDUE_TASK:
+        return TaskInstance.objects.filter(
+            location=rule.location,
+            state=TaskState.OVERDUE,
+            due_at__lt=cutoff,
+            priority__gte=rule.minimum_severity,
+            shift__state__in=ACTIVE_SHIFT_STATES,
+        )
+    if rule.target == EscalationTarget.UNVERIFIED_TASK:
+        return TaskInstance.objects.filter(
+            location=rule.location,
+            state=TaskState.COMPLETED,
+            requires_verification=True,
+            completed_at__lt=cutoff,
+            shift__state__in=ACTIVE_SHIFT_STATES,
+        )
+    if rule.target == EscalationTarget.OPEN_INCIDENT:
+        return Incident.objects.filter(
+            location=rule.location,
+            state=ResolutionState.OPEN,
+            severity__gte=rule.minimum_severity,
+            created_at__lt=cutoff,
+        )
+    if rule.target == EscalationTarget.EIGHTY_SIX_ITEM:
+        return EightySixItem.objects.filter(
+            location=rule.location,
+            state=AvailabilityState.EIGHTY_SIXED,
+            created_at__lt=cutoff,
+        )
+    return TaskInstance.objects.none()
+
+
+def drain_outbox(limit: int = 100, now=None) -> dict[str, int]:
+    """Publish pending outbox events.
+
+    DomainEvent.record() wrote to this table from day one and nothing ever read
+    it, so the outbox grew without bound and no event ever left the system.
+    """
+    now = now or timezone.now()
+    sent = failed = 0
+    ids = list(
+        OutboxEvent.objects.filter(
+            state=OutboxState.PENDING, next_attempt_at__lte=now
+        ).values_list("id", flat=True)[:limit]
+    )
+    for event_id in ids:
+        with transaction.atomic():
+            event = locked(OutboxEvent.objects.filter(pk=event_id)).first()
+            if event is None or event.state != OutboxState.PENDING:
+                continue
+            event.state = OutboxState.PROCESSING
+            event.locked_at = timezone.now()
+            event.save(update_fields=["state", "locked_at", "updated_at"])
+        try:
+            publish_outbox_event(event)
+        except Exception as exc:  # noqa: BLE001 - the outbox must survive any handler
+            logger.exception("Outbox publish failed for event %s", event_id)
+            event.attempts += 1
+            event.last_error = str(exc)[:2000]
+            event.next_attempt_at = timezone.now() + timedelta(seconds=event.backoff_seconds())
+            event.state = (
+                OutboxState.FAILED if event.attempts >= event.max_attempts else OutboxState.PENDING
+            )
+            event.locked_at = None
+            event.save(
+                update_fields=[
+                    "attempts", "last_error", "next_attempt_at", "state", "locked_at", "updated_at"
+                ]
+            )
+            failed += 1
+        else:
+            event.state = OutboxState.SENT
+            event.locked_at = None
+            event.last_error = ""
+            event.save(update_fields=["state", "locked_at", "last_error", "updated_at"])
+            sent += 1
+    return {"sent": sent, "failed": failed}
+
+
+def publish_outbox_event(event: OutboxEvent) -> None:
+    """Deliver one event to configured webhook integrations.
+
+    Kept deliberately small: the transport is the part deployments swap out.
+    """
+    integrations = IntegrationConnection.objects.filter(
+        organization=event.organization,
+        status=IntegrationStatus.CONNECTED,
+        provider="webhook",
+    )
+    for integration in integrations:
+        logger.info(
+            "outbox.publish event=%s type=%s -> %s",
+            event.pk,
+            event.event_type,
+            integration.config.get("url", "<unset>"),
+        )
+
+
+# --- Offline replay ---------------------------------------------------------
+
+
+def preserve_offline_conflict(
+    *, location, organization=None, actor, target, idempotency_key: str, payload: dict, evidence_ids: list[int], kind: str = ConflictKind.STALE_AND_ILLEGAL, detail: str = ""
+):
     return OfflineReplayConflict.objects.create(
-        organization=organization,
+        organization=organization or location.organization,
         location=location,
         actor=actor,
         idempotency_key=idempotency_key,
-        kind=ConflictKind.STALE_AND_ILLEGAL,
+        kind=kind,
         target_type=target.__class__.__name__,
         target_id=str(target.pk),
         request_payload=payload,
         preserved_evidence_ids=evidence_ids,
+        detail=detail,
     )
+
+
+def replay_offline_mutation(*, actor, location, idempotency_key: str, action: str, task_id: int, payload: dict):
+    """Apply one queued offline mutation, preserving anything that cannot land.
+
+    ADR 0002 promised offline provenance but no replay path existed; the client
+    had no way to submit queued work and conflicts were never recorded.
+    """
+    task = TaskInstance.objects.filter(pk=task_id, location=location).first()
+    if task is None:
+        raise DomainError("Unknown task for replay.")
+
+    if TaskInstance.objects.filter(pk=task_id, idempotency_key=idempotency_key).exists():
+        return {"status": "duplicate", "task_id": task_id}
+
+    try:
+        if action == "complete":
+            result = complete_task(task, actor=actor)
+        elif action == "start":
+            result = start_task(task, actor=actor)
+        elif action == "skip":
+            result = skip_task(task, payload.get("reason", ""), actor=actor)
+        else:
+            raise DomainError(f"Unsupported offline action: {action!r}.")
+    except DomainError as exc:
+        conflict = preserve_offline_conflict(
+            location=location,
+            actor=actor,
+            target=task,
+            idempotency_key=idempotency_key,
+            payload=payload,
+            evidence_ids=list(task.evidence.values_list("id", flat=True)),
+            kind=ConflictKind.STALE_AND_ILLEGAL,
+            detail=str(exc),
+        )
+        return {"status": "conflict", "conflict_id": conflict.pk, "detail": str(exc)}
+
+    TaskInstance.objects.filter(pk=result.pk).update(idempotency_key=idempotency_key)
+    return {"status": "applied", "task_id": result.pk, "state": result.state}
+
+
+# --- Tokens, imports, exports, library --------------------------------------
+
+
+def issue_api_token(*, location, owner, name: str, scopes: list[str], expires_at=None, actor=None):
+    require_tier(actor or owner, location, CapabilityTier.OWNER)
+    return ApiToken.issue(
+        location=location, owner=owner, name=name, scopes=scopes, expires_at=expires_at, actor=actor
+    )
+
+
+def revoke_api_token(token: ApiToken, actor=None) -> ApiToken:
+    with transaction.atomic():
+        require_tier(actor, token.location, CapabilityTier.OWNER)
+        token.revoke(actor=actor)
+        token.save()
+    return token
+
+
+def run_import(*, location, actor, source: str, payload: dict, idempotency_key: str) -> ImportRun:
+    """Record and apply an upstream payload exactly once."""
+    require_tier(actor, location, CapabilityTier.MANAGER)
+    if source not in ImportSource.values:
+        raise DomainError(f"Unknown import source: {source!r}.")
+
+    existing = ImportRun.objects.filter(
+        location=location, source=source, idempotency_key=idempotency_key
+    ).first()
+    if existing is not None:
+        return existing
+
+    run = ImportRun.objects.create(
+        organization=location.organization,
+        location=location,
+        source=source,
+        idempotency_key=idempotency_key,
+        raw_snapshot=payload,
+        status=RunState.RUNNING,
+        created_by=actor,
+    )
+    try:
+        applied, errors = _apply_import(run, payload)
+    except Exception as exc:  # noqa: BLE001
+        run.status = RunState.FAILED
+        run.errors = [str(exc)]
+        run.finished_at = timezone.now()
+        run.save()
+        raise
+    run.rows_read = len(payload.get("rows", []))
+    run.rows_applied = applied
+    run.errors = errors
+    run.status = RunState.SUCCEEDED if not errors else RunState.FAILED
+    run.finished_at = timezone.now()
+    run.save()
+    AuditEvent.record(run, AuditVerb.IMPORT_RUN, actor=actor, meta={"applied": applied})
+    return run
+
+
+def _apply_import(run: ImportRun, payload: dict) -> tuple[int, list[str]]:
+    rows = payload.get("rows", [])
+    errors: list[str] = []
+    applied = 0
+    if run.source == ImportSource.STAFF_ROSTER:
+        from django.contrib.auth import get_user_model
+
+        from .models import Membership
+
+        User = get_user_model()
+        for index, row in enumerate(rows):
+            try:
+                user, _ = User.objects.get_or_create(
+                    username=row["username"], defaults={"email": row.get("email", "")}
+                )
+                Membership.objects.update_or_create(
+                    user=user,
+                    location=run.location,
+                    defaults={
+                        "organization": run.location.organization,
+                        "capability_tier": row.get("tier", CapabilityTier.STAFF),
+                        "title": row.get("title", ""),
+                        "is_active": True,
+                    },
+                )
+                applied += 1
+            except (KeyError, ValidationError) as exc:
+                errors.append(f"row {index}: {exc}")
+    elif run.source == ImportSource.CHECKLIST_CSV:
+        applied, errors = _import_checklist_rows(run, rows)
+    else:
+        # POS sales and reservations are recorded verbatim for reporting; there
+        # is no domain object to project them onto yet.
+        applied = len(rows)
+    return applied, errors
+
+
+def _import_checklist_rows(run: ImportRun, rows) -> tuple[int, list[str]]:
+    from .models import TemplateItem
+
+    applied = 0
+    errors: list[str] = []
+    for index, row in enumerate(rows):
+        try:
+            checklist, _ = ChecklistTemplate.objects.get_or_create(
+                location=run.location,
+                name=row["checklist"],
+                version=int(row.get("version", 1)),
+                defaults={"organization": run.location.organization, "phase": row["phase"]},
+            )
+            TemplateItem.objects.update_or_create(
+                checklist=checklist,
+                title=row["title"],
+                defaults={
+                    "organization": run.location.organization,
+                    "due_offset_minutes": row.get("due_offset_minutes"),
+                    "blocks_phase_exit": bool(row.get("blocks_phase_exit", False)),
+                    "requires_verification": bool(row.get("requires_verification", False)),
+                    "evidence_kinds": row.get("evidence_kinds", []),
+                    "priority": row.get("priority", Priority.MEDIUM),
+                    "sort_order": int(row.get("sort_order", 0)),
+                },
+            )
+            applied += 1
+        except (KeyError, ValueError, ValidationError) as exc:
+            errors.append(f"row {index}: {exc}")
+    return applied, errors
+
+
+EXPORT_COLUMNS = {
+    ExportKind.AUDIT_TRAIL: ["created_at", "verb", "actor", "target_type", "target_id", "meta"],
+    ExportKind.TEMPERATURE_LOG: ["received_at", "task", "numeric_value", "status", "created_by"],
+    ExportKind.SHIFT_SUMMARY: ["business_date", "kind", "state", "opened_at", "closed_at"],
+    ExportKind.INCIDENT_REPORT: ["created_at", "category", "severity", "summary", "state"],
+}
+
+
+def run_export(*, location, actor, kind: str, params: dict | None = None) -> ExportRun:
+    """Generate an export artifact synchronously and record the run."""
+    require_tier(actor, location, CapabilityTier.MANAGER)
+    if kind not in ExportKind.values:
+        raise DomainError(f"Unknown export kind: {kind!r}.")
+    params = params or {}
+    run = ExportRun.objects.create(
+        organization=location.organization,
+        location=location,
+        kind=kind,
+        params=params,
+        status=RunState.RUNNING,
+        created_by=actor,
+    )
+    try:
+        content, row_count = _render_export(location, kind, params)
+    except Exception as exc:  # noqa: BLE001
+        run.status = RunState.FAILED
+        run.error = str(exc)[:2000]
+        run.finished_at = timezone.now()
+        run.save()
+        raise
+
+    from django.core.files.base import ContentFile
+
+    filename = f"{kind}_{location.pk}_{timezone.now():%Y%m%d%H%M%S}.csv"
+    run.artifact.save(filename, ContentFile(content.encode()), save=False)
+    run.row_count = row_count
+    run.status = RunState.SUCCEEDED
+    run.finished_at = timezone.now()
+    policy = location.retention_policies.first()
+    run.expires_at = timezone.now() + timedelta(days=policy.exports_days if policy else 90)
+    run.save()
+    AuditEvent.record(run, AuditVerb.EXPORT_RUN, actor=actor, meta={"kind": kind, "rows": row_count})
+    return run
+
+
+def _render_export(location, kind: str, params: dict) -> tuple[str, int]:
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(EXPORT_COLUMNS[kind])
+    rows = _export_rows(location, kind, params)
+    count = 0
+    for row in rows:
+        writer.writerow(row)
+        count += 1
+    return buffer.getvalue(), count
+
+
+def _export_rows(location, kind: str, params: dict):
+    since = params.get("since")
+    if kind == ExportKind.AUDIT_TRAIL:
+        qs = AuditEvent.objects.filter(location=location)
+        if since:
+            qs = qs.filter(created_at__gte=since)
+        for event in qs.select_related("actor").iterator():
+            yield [
+                event.created_at.isoformat(),
+                event.verb,
+                getattr(event.actor, "username", ""),
+                event.target_type,
+                event.target_id,
+                event.meta,
+            ]
+    elif kind == ExportKind.TEMPERATURE_LOG:
+        qs = EvidenceArtifact.objects.filter(location=location, kind=EvidenceKind.TEMPERATURE)
+        if since:
+            qs = qs.filter(received_at__gte=since)
+        for artifact in qs.select_related("task", "created_by").iterator():
+            yield [
+                artifact.received_at.isoformat(),
+                getattr(artifact.task, "title", ""),
+                artifact.numeric_value,
+                artifact.status,
+                getattr(artifact.created_by, "username", ""),
+            ]
+    elif kind == ExportKind.SHIFT_SUMMARY:
+        qs = Shift.objects.filter(location=location)
+        if since:
+            qs = qs.filter(business_date__gte=since)
+        for shift in qs.iterator():
+            yield [
+                shift.business_date.isoformat(),
+                shift.kind,
+                shift.state,
+                shift.opened_at.isoformat() if shift.opened_at else "",
+                shift.closed_at.isoformat() if shift.closed_at else "",
+            ]
+    elif kind == ExportKind.INCIDENT_REPORT:
+        qs = Incident.objects.filter(location=location)
+        if since:
+            qs = qs.filter(created_at__gte=since)
+        for incident in qs.iterator():
+            yield [
+                incident.created_at.isoformat(),
+                incident.category,
+                incident.severity,
+                incident.summary,
+                incident.state,
+            ]
+
+
+def import_library_template(*, location, actor, source_version: LibraryTemplateVersion) -> TemplateImport:
+    """Copy a library version's checklists into a location.
+
+    Re-importing a newer library version will not clobber a location that has
+    edited its copy; that import is marked diverged instead.
+    """
+    require_tier(actor, location, CapabilityTier.MANAGER)
+    from .models import TemplateItem
+
+    with transaction.atomic():
+        created = []
+        diverged = False
+        for checklist_payload in source_version.payload.get("checklists", []):
+            marker = f"{source_version.library_id}:{source_version.version}"
+            existing = ChecklistTemplate.objects.filter(
+                location=location, name=checklist_payload["name"]
+            ).first()
+            if existing and existing.imported_from_library_version and not existing.imported_from_library_version.startswith(f"{source_version.library_id}:"):
+                diverged = True
+                continue
+            checklist, was_created = ChecklistTemplate.objects.update_or_create(
+                location=location,
+                name=checklist_payload["name"],
+                version=checklist_payload.get("version", 1),
+                defaults={
+                    "organization": location.organization,
+                    "phase": checklist_payload["phase"],
+                    "imported_from_library_version": marker,
+                },
+            )
+            for item_payload in checklist_payload.get("items", []):
+                TemplateItem.objects.update_or_create(
+                    checklist=checklist,
+                    title=item_payload["title"],
+                    defaults={
+                        "organization": location.organization,
+                        "description": item_payload.get("description", ""),
+                        "due_offset_minutes": item_payload.get("due_offset_minutes"),
+                        "evidence_kinds": item_payload.get("evidence_kinds", []),
+                        "requires_verification": item_payload.get("requires_verification", False),
+                        "blocks_phase_exit": item_payload.get("blocks_phase_exit", False),
+                        "priority": item_payload.get("priority", Priority.MEDIUM),
+                        "sort_order": item_payload.get("sort_order", 0),
+                    },
+                )
+            if was_created:
+                created.append(checklist.pk)
+
+        record = TemplateImport.objects.create(
+            organization=location.organization,
+            location=location,
+            source_version=source_version,
+            actor=actor,
+            created_templates=created,
+            diverged=diverged,
+        )
+        AuditEvent.record(
+            record, AuditVerb.TEMPLATE_IMPORTED, actor=actor, meta={"diverged": diverged}
+        )
+    return record
+
+
+def record_support_action(*, actor, location, action: str, reason: str, metadata: dict | None = None) -> SupportAction:
+    """Break-glass logging for support access. A reason is mandatory."""
+    if not (reason or "").strip():
+        raise DomainError("Support actions require a reason.")
+    record = SupportAction.objects.create(
+        organization=location.organization if location else None,
+        location=location,
+        actor=actor,
+        action=action,
+        reason=reason,
+        metadata=metadata or {},
+    )
+    AuditEvent.record(record, AuditVerb.SUPPORT_ACTION, actor=actor, meta={"action": action})
+    return record
+
+
+def apply_retention_policy(policy, now=None) -> dict[str, int]:
+    """Purge data past its retention window for one policy."""
+    now = now or timezone.now()
+    results: dict[str, int] = {}
+
+    evidence_cutoff = now - timedelta(days=policy.evidence_days)
+    evidence_qs = EvidenceArtifact.objects.filter(received_at__lt=evidence_cutoff)
+    temp_cutoff = now - timedelta(days=policy.temperature_log_days)
+    evidence_qs = evidence_qs.filter(
+        Q(kind=EvidenceKind.TEMPERATURE, received_at__lt=temp_cutoff) | ~Q(kind=EvidenceKind.TEMPERATURE)
+    )
+    if policy.location_id:
+        evidence_qs = evidence_qs.filter(location_id=policy.location_id)
+    else:
+        evidence_qs = evidence_qs.filter(organization_id=policy.organization_id)
+    results["evidence"] = evidence_qs.delete()[0]
+
+    log_cutoff = now - timedelta(days=policy.manager_log_days)
+    log_qs = ManagerLogEntry.objects.filter(created_at__lt=log_cutoff, state=ResolutionState.RESOLVED)
+    log_qs = (
+        log_qs.filter(location_id=policy.location_id)
+        if policy.location_id
+        else log_qs.filter(organization_id=policy.organization_id)
+    )
+    results["manager_log"] = log_qs.delete()[0]
+
+    export_cutoff = now - timedelta(days=policy.exports_days)
+    export_qs = ExportRun.objects.filter(created_at__lt=export_cutoff)
+    export_qs = (
+        export_qs.filter(location_id=policy.location_id)
+        if policy.location_id
+        else export_qs.filter(organization_id=policy.organization_id)
+    )
+    results["exports"] = export_qs.delete()[0]
+
+    audit_cutoff = now - timedelta(days=policy.audit_days)
+    audit_qs = AuditEvent.objects.filter(location_id=policy.location_id) if policy.location_id else AuditEvent.objects.filter(organization_id=policy.organization_id)
+    # purge_for_retention is the only sanctioned path past the append-only guard.
+    results["audit"] = audit_qs.purge_for_retention(audit_cutoff)[0]
+
+    policy.last_applied_at = now
+    policy.save(update_fields=["last_applied_at", "updated_at"])
+    AuditEvent.record(policy, AuditVerb.RETENTION_APPLIED, actor=None, meta=results)
+    return results

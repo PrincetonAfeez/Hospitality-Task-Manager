@@ -8,32 +8,39 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-from datetime import datetime
-from datetime import time
+from datetime import date, datetime, time, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from django.conf import settings
-from django.core.exceptions import ValidationError
+from django.core.exceptions import FieldDoesNotExist, ValidationError
 from django.db import models
 from django.utils import timezone
 
 from .enums import (
+    ApiScope,
     AuditVerb,
     AvailabilityState,
     CapabilityTier,
     ConflictKind,
-    DONE_TASK_STATES,
+    DispatchChannel,
+    EscalationTarget,
     EvidenceKind,
     EvidenceStatus,
+    ExportKind,
+    ImportSource,
     IncidentCategory,
+    IntegrationStatus,
     LogCategory,
     NotificationVerb,
     OutboxState,
     Priority,
     RecoveryActionKind,
     ResolutionState,
+    RunState,
     ShiftKind,
     ShiftState,
+    TaskPhase,
     TaskState,
     Visibility,
 )
@@ -63,12 +70,55 @@ class Organization(TimeStamped):
 
 
 class TenantScoped(TimeStamped):
+    """Base for rows that belong to exactly one organization.
+
+    ``organization`` is denormalised so tenant filters never need a join, which
+    means it can drift from ``location.organization`` and silently split a
+    tenant across two orgs. Every write therefore reconciles the two: a missing
+    organization is derived from the location, and a conflicting one is refused.
+    """
+
     organization = models.ForeignKey(
         Organization, on_delete=models.CASCADE, related_name="%(class)ss"
     )
 
     class Meta:
         abstract = True
+
+    def _reconcile_tenant(self) -> bool:
+        """Return True if organization was derived from the location."""
+        try:
+            self._meta.get_field("location")
+        except FieldDoesNotExist:
+            return False
+        if self.location_id is None:
+            return False
+        location_org_id = self.location.organization_id
+        if self.organization_id is None:
+            self.organization_id = location_org_id
+            return True
+        if self.organization_id != location_org_id:
+            raise ValidationError(
+                {
+                    "organization": (
+                        f"{self.__class__.__name__}.organization "
+                        f"({self.organization_id}) does not match "
+                        f"location.organization ({location_org_id})."
+                    )
+                }
+            )
+        return False
+
+    def clean(self) -> None:
+        super().clean()
+        self._reconcile_tenant()
+
+    def save(self, *args, **kwargs):
+        derived = self._reconcile_tenant()
+        update_fields = kwargs.get("update_fields")
+        if derived and update_fields is not None and "organization" not in update_fields:
+            kwargs["update_fields"] = list(update_fields) + ["organization"]
+        return super().save(*args, **kwargs)
 
 
 class Location(TenantScoped):
@@ -136,6 +186,10 @@ class ShiftTemplate(TenantScoped):
     is_active = models.BooleanField(default=True)
     starts_at_local = models.TimeField()
     ends_at_local = models.TimeField()
+    ends_next_day = models.BooleanField(
+        default=False,
+        help_text="Shift runs past midnight; the end clock time falls on the following calendar day.",
+    )
     materialization_horizon_days = models.PositiveIntegerField(default=14)
 
     class Meta:
@@ -147,6 +201,30 @@ class ShiftTemplate(TenantScoped):
 
     def __str__(self) -> str:
         return f"{self.name} v{self.version}"
+
+    def clean(self) -> None:
+        super().clean()
+        if self.ends_at_local <= self.starts_at_local and not self.ends_next_day:
+            raise ValidationError(
+                {
+                    "ends_next_day": (
+                        "End time is not after start time, so this shift must be "
+                        "marked as ending the next day."
+                    )
+                }
+            )
+
+    def window_for(self, business_date: date) -> tuple[datetime, datetime]:
+        """Return the (start, end) UTC instants for this template on a date.
+
+        Overnight shifts (20:00 -> 02:00) roll the end onto the following
+        calendar day rather than producing a negative duration.
+        """
+        tz = ZoneInfo(self.location.timezone)
+        start = datetime.combine(business_date, self.starts_at_local, tz)
+        end_date = business_date + timedelta(days=1) if self.ends_next_day else business_date
+        end = datetime.combine(end_date, self.ends_at_local, tz)
+        return start.astimezone(ZoneInfo("UTC")), end.astimezone(ZoneInfo("UTC"))
 
 
 class ChecklistTemplate(TenantScoped):
@@ -161,7 +239,7 @@ class ChecklistTemplate(TenantScoped):
         blank=True,
     )
     name = models.CharField(max_length=180)
-    phase = models.CharField(max_length=20, choices=ShiftState.choices)
+    phase = models.CharField(max_length=20, choices=TaskPhase.choices)
     version = models.PositiveIntegerField(default=1)
     is_active = models.BooleanField(default=True)
     imported_from_library_version = models.CharField(max_length=120, blank=True)
@@ -198,18 +276,43 @@ class TemplateItem(TenantScoped):
 
 
 class RecurringRule(TenantScoped):
+    """Schedule that expands into concrete Shifts across the horizon."""
+
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="recurring_rules")
     shift_template = models.ForeignKey(
         ShiftTemplate, on_delete=models.CASCADE, related_name="recurring_rules"
     )
     name = models.CharField(max_length=160)
-    days_of_week = models.JSONField(default=list)
+    days_of_week = models.JSONField(
+        default=list, help_text="ISO weekdays, Monday=1 ... Sunday=7."
+    )
     active_from = models.DateField()
     active_until = models.DateField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
 
+    class Meta:
+        ordering = ["name"]
+        indexes = [models.Index(fields=["location", "is_active"])]
+
     def __str__(self) -> str:
         return self.name
+
+    def clean(self) -> None:
+        super().clean()
+        days = self.days_of_week or []
+        if not isinstance(days, list) or any(d not in range(1, 8) for d in days):
+            raise ValidationError(
+                {"days_of_week": "Must be a list of ISO weekday numbers (Monday=1 ... Sunday=7)."}
+            )
+        if self.active_until and self.active_until < self.active_from:
+            raise ValidationError({"active_until": "Must not be before active_from."})
+
+    def covers(self, business_date: date) -> bool:
+        if not self.is_active or business_date < self.active_from:
+            return False
+        if self.active_until and business_date > self.active_until:
+            return False
+        return business_date.isoweekday() in (self.days_of_week or [])
 
 
 class Shift(TenantScoped):
@@ -220,8 +323,6 @@ class Shift(TenantScoped):
     template_version = models.PositiveIntegerField(default=1)
     business_date = models.DateField()
     kind = models.CharField(max_length=20, choices=ShiftKind.choices, default=ShiftKind.SERVICE)
-    local_start = models.DateTimeField()
-    local_end = models.DateTimeField()
     utc_start = models.DateTimeField()
     utc_end = models.DateTimeField()
     state = models.CharField(max_length=24, choices=ShiftState.choices, default=ShiftState.SCHEDULED)
@@ -230,13 +331,18 @@ class Shift(TenantScoped):
     )
     opened_at = models.DateTimeField(null=True, blank=True)
     closed_at = models.DateTimeField(null=True, blank=True)
+    handed_off_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
-        ordering = ["-business_date", "local_start"]
+        ordering = ["-business_date", "utc_start"]
         constraints = [
             models.UniqueConstraint(
                 fields=["location", "business_date", "kind"], name="uniq_shift_location_date_kind"
-            )
+            ),
+            models.CheckConstraint(
+                condition=models.Q(utc_end__gt=models.F("utc_start")),
+                name="shift_ends_after_it_starts",
+            ),
         ]
         indexes = [
             models.Index(fields=["location", "state"]),
@@ -246,30 +352,63 @@ class Shift(TenantScoped):
     def __str__(self) -> str:
         return f"{self.location} {self.business_date} {self.get_kind_display()}"
 
+    @property
+    def tz(self) -> ZoneInfo:
+        return ZoneInfo(self.location.timezone)
+
+    @property
+    def local_start(self) -> datetime:
+        """Wall-clock start at the venue. Derived: the DB stores UTC only."""
+        return self.utc_start.astimezone(self.tz)
+
+    @property
+    def local_end(self) -> datetime:
+        return self.utc_end.astimezone(self.tz)
+
     def _require_state(self, *states: str) -> None:
         if self.state not in states:
             raise DomainError(f"Shift must be in {states}; got {self.state}.")
 
+    @staticmethod
+    def _require_reason(reason: str) -> str:
+        reason = (reason or "").strip()
+        if not reason:
+            raise DomainError("A reason is required for this action.")
+        return reason
+
+    def _unsatisfied_blocking_tasks(self, phase: str):
+        """Blocking tasks that do not yet clear the phase gate.
+
+        A skipped task is *resolved* but not *done*: allowing a skip to open the
+        gate would make blocks_phase_exit unenforceable by anyone with a Skip
+        button. A task that requires verification must actually be verified.
+        """
+        return self.tasks.filter(phase=phase, blocks_phase_exit=True).exclude(
+            models.Q(state=TaskState.VERIFIED)
+            | models.Q(state=TaskState.COMPLETED, requires_verification=False)
+        )
+
     def required_open_tasks_done(self) -> bool:
-        return not self.tasks.filter(
-            phase=ShiftState.OPENING, blocks_phase_exit=True
-        ).exclude(state__in=DONE_TASK_STATES).exists()
+        return not self._unsatisfied_blocking_tasks(TaskPhase.OPENING).exists()
 
     def required_close_tasks_done(self) -> bool:
-        return not self.tasks.filter(
-            phase=ShiftState.CLOSING, blocks_phase_exit=True
-        ).exclude(state__in=DONE_TASK_STATES).exists()
+        return not self._unsatisfied_blocking_tasks(TaskPhase.CLOSING).exists()
 
     def start_opening(self, actor=None) -> None:
         self._require_state(ShiftState.SCHEDULED)
         self.state = ShiftState.OPENING
         AuditEvent.record(self, AuditVerb.SHIFT_OPENING, actor=actor)
-        DomainEvent.record(self, "ShiftOpened", actor=actor)
+        DomainEvent.record(self, "ShiftOpeningStarted", actor=actor)
 
     def open_service(self, actor=None) -> None:
         self._require_state(ShiftState.OPENING)
-        if not self.required_open_tasks_done():
-            raise DomainError("Blocking opening tasks are incomplete.")
+        outstanding = list(
+            self._unsatisfied_blocking_tasks(TaskPhase.OPENING).values_list("title", flat=True)
+        )
+        if outstanding:
+            raise DomainError(
+                "Blocking opening tasks are incomplete: " + ", ".join(outstanding)
+            )
         self.state = ShiftState.OPEN
         self.opened_at = timezone.now()
         AuditEvent.record(self, AuditVerb.SHIFT_OPENED, actor=actor)
@@ -277,6 +416,10 @@ class Shift(TenantScoped):
 
     def force_open(self, reason: str, actor=None) -> None:
         self._require_state(ShiftState.OPENING)
+        reason = self._require_reason(reason)
+        outstanding = list(
+            self._unsatisfied_blocking_tasks(TaskPhase.OPENING).values_list("title", flat=True)
+        )
         self.state = ShiftState.OPEN
         self.opened_at = timezone.now()
         ManagerLogEntry.objects.create(
@@ -290,18 +433,34 @@ class Shift(TenantScoped):
             body=f"Force-opened with incomplete work: {reason}",
             carry_forward=True,
         )
-        AuditEvent.record(self, AuditVerb.SHIFT_FORCE_OPENED, actor=actor, meta={"reason": reason})
-        DomainEvent.record(self, "ShiftForceOpened", actor=actor, payload={"reason": reason})
+        AuditEvent.record(
+            self,
+            AuditVerb.SHIFT_FORCE_OPENED,
+            actor=actor,
+            meta={"reason": reason, "outstanding": outstanding},
+        )
+        DomainEvent.record(
+            self,
+            "ShiftForceOpened",
+            actor=actor,
+            payload={"reason": reason, "outstanding": outstanding},
+        )
 
     def start_closing(self, actor=None) -> None:
         self._require_state(ShiftState.OPEN)
         self.state = ShiftState.CLOSING
         AuditEvent.record(self, AuditVerb.SHIFT_CLOSING, actor=actor)
+        DomainEvent.record(self, "ShiftClosingStarted", actor=actor)
 
     def close_out(self, actor=None) -> None:
         self._require_state(ShiftState.CLOSING)
-        if not self.required_close_tasks_done():
-            raise DomainError("Blocking closing tasks are incomplete.")
+        outstanding = list(
+            self._unsatisfied_blocking_tasks(TaskPhase.CLOSING).values_list("title", flat=True)
+        )
+        if outstanding:
+            raise DomainError(
+                "Blocking closing tasks are incomplete: " + ", ".join(outstanding)
+            )
         self.state = ShiftState.CLOSED
         self.closed_at = timezone.now()
         AuditEvent.record(self, AuditVerb.SHIFT_CLOSED, actor=actor)
@@ -309,6 +468,10 @@ class Shift(TenantScoped):
 
     def force_close(self, reason: str, actor=None) -> None:
         self._require_state(ShiftState.CLOSING)
+        reason = self._require_reason(reason)
+        outstanding = list(
+            self._unsatisfied_blocking_tasks(TaskPhase.CLOSING).values_list("title", flat=True)
+        )
         self.state = ShiftState.CLOSED
         self.closed_at = timezone.now()
         ManagerLogEntry.objects.create(
@@ -322,18 +485,52 @@ class Shift(TenantScoped):
             body=f"Force-closed with incomplete work: {reason}",
             carry_forward=True,
         )
-        AuditEvent.record(self, AuditVerb.SHIFT_FORCE_CLOSED, actor=actor, meta={"reason": reason})
+        AuditEvent.record(
+            self,
+            AuditVerb.SHIFT_FORCE_CLOSED,
+            actor=actor,
+            meta={"reason": reason, "outstanding": outstanding},
+        )
+        DomainEvent.record(
+            self,
+            "ShiftForceClosed",
+            actor=actor,
+            payload={"reason": reason, "outstanding": outstanding},
+        )
+
+    def hand_off(self, actor=None) -> None:
+        """Retire a closed shift once its handoff packet is frozen.
+
+        This is the transition that lets the dashboard stop showing yesterday.
+        """
+        self._require_state(ShiftState.CLOSED)
+        if not hasattr(self, "handoff_packet"):
+            raise DomainError("Freeze the handoff packet before handing off.")
+        self.state = ShiftState.HANDED_OFF
+        self.handed_off_at = timezone.now()
+        AuditEvent.record(self, AuditVerb.SHIFT_HANDED_OFF, actor=actor)
+        DomainEvent.record(self, "ShiftHandedOff", actor=actor)
 
     def cancel(self, reason: str, actor=None) -> None:
         self._require_state(ShiftState.SCHEDULED, ShiftState.OPENING)
+        reason = self._require_reason(reason)
         self.state = ShiftState.CANCELLED
         AuditEvent.record(self, AuditVerb.SHIFT_CANCELLED, actor=actor, meta={"reason": reason})
+        DomainEvent.record(self, "ShiftCancelled", actor=actor, payload={"reason": reason})
 
     def build_handoff_payload(self) -> dict[str, Any]:
         tasks = list(
             self.tasks.order_by("phase", "sort_order").values(
                 "title", "phase", "state", "was_late", "priority"
             )
+        )
+        outstanding_blockers = list(
+            self.tasks.filter(blocks_phase_exit=True)
+            .exclude(
+                models.Q(state=TaskState.VERIFIED)
+                | models.Q(state=TaskState.COMPLETED, requires_verification=False)
+            )
+            .values("title", "phase", "state")
         )
         carry_forward = list(
             ManagerLogEntry.open_carry_forward(self.location).values(
@@ -355,6 +552,7 @@ class Shift(TenantScoped):
             "business_date": self.business_date.isoformat(),
             "frozen_at": timezone.now().isoformat(),
             "tasks": tasks,
+            "outstanding_blockers": outstanding_blockers,
             "carry_forward": carry_forward,
             "active_86": active_86,
             "incidents": incidents,
@@ -370,7 +568,7 @@ class TaskInstance(TenantScoped):
     pinned_template_version = models.PositiveIntegerField(default=1)
     title = models.CharField(max_length=220)
     description = models.TextField(blank=True)
-    phase = models.CharField(max_length=24, choices=ShiftState.choices)
+    phase = models.CharField(max_length=24, choices=TaskPhase.choices)
     stations = models.ManyToManyField(Station, blank=True, related_name="tasks")
     due_at = models.DateTimeField(null=True, blank=True)
     evidence_kinds = models.JSONField(default=list, blank=True)
@@ -413,48 +611,84 @@ class TaskInstance(TenantScoped):
         if self.state not in states:
             raise DomainError(f"Task must be in {states}; got {self.state}.")
 
-    def evidence_satisfied(self) -> bool:
+    def missing_evidence_kinds(self) -> set[str]:
         required = set(self.evidence_kinds or [])
         if not required:
-            return True
+            return set()
         existing = set(
             self.evidence.filter(status=EvidenceStatus.VALIDATED).values_list("kind", flat=True)
         )
-        return required.issubset(existing)
+        return required - existing
+
+    def evidence_satisfied(self) -> bool:
+        return not self.missing_evidence_kinds()
 
     def start(self, actor=None) -> None:
-        self._require_state(TaskState.PENDING, TaskState.REOPENED)
+        self._require_state(TaskState.PENDING, TaskState.REOPENED, TaskState.OVERDUE)
         self.state = TaskState.IN_PROGRESS
         self.assignee = actor
         AuditEvent.record(self, AuditVerb.TASK_STARTED, actor=actor)
 
     def complete(self, actor=None) -> None:
-        self._require_state(TaskState.PENDING, TaskState.IN_PROGRESS, TaskState.OVERDUE, TaskState.REOPENED)
+        self._require_state(
+            TaskState.PENDING,
+            TaskState.IN_PROGRESS,
+            TaskState.OVERDUE,
+            TaskState.REOPENED,
+            # Re-attempting completion after evidence was rejected or is still
+            # outstanding must be possible, or the task is stranded forever.
+            TaskState.COMPLETION_PENDING_EVIDENCE,
+            TaskState.EVIDENCE_REJECTED,
+        )
         now = timezone.now()
         self.was_late = self.state == TaskState.OVERDUE or bool(self.due_at and self.due_at < now)
         if self.due_at and self.due_at < now:
             self.late_seconds = int((now - self.due_at).total_seconds())
         self.completed_by = actor
         self.completed_at = now
-        if self.evidence_satisfied():
+        missing = self.missing_evidence_kinds()
+        if not missing:
             self.state = TaskState.COMPLETED
             AuditEvent.record(self, AuditVerb.TASK_COMPLETED, actor=actor, meta={"late": self.was_late})
             DomainEvent.record(self, "TaskCompleted", actor=actor, payload={"late": self.was_late})
         else:
             self.state = TaskState.COMPLETION_PENDING_EVIDENCE
-            AuditEvent.record(self, AuditVerb.TASK_PENDING_EVIDENCE, actor=actor)
+            AuditEvent.record(
+                self,
+                AuditVerb.TASK_PENDING_EVIDENCE,
+                actor=actor,
+                meta={"missing": sorted(missing)},
+            )
 
     def mark_overdue(self) -> None:
-        self._require_state(TaskState.PENDING, TaskState.IN_PROGRESS)
+        self._require_state(TaskState.PENDING, TaskState.IN_PROGRESS, TaskState.REOPENED)
         self.state = TaskState.OVERDUE
         AuditEvent.record(self, AuditVerb.TASK_OVERDUE, actor=None)
         DomainEvent.record(self, "TaskOverdue", actor=None)
 
     def maybe_promote_after_evidence(self, actor=None) -> None:
-        if self.state == TaskState.COMPLETION_PENDING_EVIDENCE and self.evidence_satisfied():
-            self.state = TaskState.COMPLETED
-            AuditEvent.record(self, AuditVerb.TASK_COMPLETED, actor=actor, meta={"from_pending_evidence": True})
-            DomainEvent.record(self, "TaskCompleted", actor=actor)
+        if self.state not in (TaskState.COMPLETION_PENDING_EVIDENCE, TaskState.EVIDENCE_REJECTED):
+            return
+        if not self.evidence_satisfied():
+            return
+        self.state = TaskState.COMPLETED
+        if self.completed_at is None:
+            self.completed_at = timezone.now()
+            self.completed_by = actor
+        AuditEvent.record(
+            self, AuditVerb.TASK_COMPLETED, actor=actor, meta={"from_pending_evidence": True}
+        )
+        DomainEvent.record(self, "TaskCompleted", actor=actor, payload={"late": self.was_late})
+
+    def reject_evidence(self, reason: str, actor=None) -> None:
+        """Send a contingent completion back to the floor with a reason."""
+        self._require_state(TaskState.COMPLETION_PENDING_EVIDENCE, TaskState.COMPLETED)
+        reason = Shift._require_reason(reason)
+        self.state = TaskState.EVIDENCE_REJECTED
+        self.completed_at = None
+        self.completed_by = None
+        AuditEvent.record(self, AuditVerb.EVIDENCE_REJECTED, actor=actor, meta={"reason": reason})
+        DomainEvent.record(self, "TaskEvidenceRejected", actor=actor, payload={"reason": reason})
 
     def verify(self, actor=None) -> None:
         self._require_state(TaskState.COMPLETED)
@@ -462,16 +696,38 @@ class TaskInstance(TenantScoped):
         self.verified_by = actor
         self.verified_at = timezone.now()
         AuditEvent.record(self, AuditVerb.TASK_VERIFIED, actor=actor)
+        DomainEvent.record(self, "TaskVerified", actor=actor)
 
     def skip(self, reason: str, actor=None) -> None:
-        self._require_state(TaskState.PENDING, TaskState.IN_PROGRESS, TaskState.OVERDUE, TaskState.REOPENED)
+        self._require_state(
+            TaskState.PENDING,
+            TaskState.IN_PROGRESS,
+            TaskState.OVERDUE,
+            TaskState.REOPENED,
+            TaskState.COMPLETION_PENDING_EVIDENCE,
+            TaskState.EVIDENCE_REJECTED,
+        )
+        reason = Shift._require_reason(reason)
         self.state = TaskState.SKIPPED
         AuditEvent.record(self, AuditVerb.TASK_SKIPPED, actor=actor, meta={"reason": reason})
+        DomainEvent.record(self, "TaskSkipped", actor=actor, payload={"reason": reason})
 
     def reopen(self, reason: str, actor=None) -> None:
-        self._require_state(TaskState.COMPLETED, TaskState.VERIFIED, TaskState.SKIPPED)
+        self._require_state(
+            TaskState.COMPLETED,
+            TaskState.VERIFIED,
+            TaskState.SKIPPED,
+            TaskState.COMPLETION_PENDING_EVIDENCE,
+            TaskState.EVIDENCE_REJECTED,
+        )
+        reason = Shift._require_reason(reason)
         self.state = TaskState.REOPENED
+        self.completed_at = None
+        self.completed_by = None
+        self.verified_at = None
+        self.verified_by = None
         AuditEvent.record(self, AuditVerb.TASK_REOPENED, actor=actor, meta={"reason": reason})
+        DomainEvent.record(self, "TaskReopened", actor=actor, payload={"reason": reason})
 
 
 class EvidenceArtifact(TenantScoped):
@@ -502,14 +758,29 @@ class EvidenceArtifact(TenantScoped):
         indexes = [
             models.Index(fields=["location", "kind"]),
             models.Index(fields=["status", "received_at"]),
+            models.Index(fields=["task", "status"]),
+        ]
+        constraints = [
+            # clean() alone never ran: attach_evidence uses objects.create(),
+            # which skips full_clean(). The invariant belongs in the database.
+            models.CheckConstraint(
+                condition=models.Q(task__isnull=False) | models.Q(log_entry__isnull=False),
+                name="evidence_requires_a_parent",
+            )
         ]
 
     def clean(self) -> None:
-        if not self.task and not self.log_entry:
+        super().clean()
+        if not self.task_id and not self.log_entry_id:
             raise ValidationError("Evidence must attach to a task or log entry.")
 
     def __str__(self) -> str:
         return f"{self.kind} evidence"
+
+    def reject(self, reason: str, actor=None) -> None:
+        self.status = EvidenceStatus.FAILED
+        self.failure_reason = reason[:240]
+        AuditEvent.record(self, AuditVerb.EVIDENCE_REJECTED, actor=actor, meta={"reason": reason})
 
 
 class ManagerLogEntry(TenantScoped):
@@ -577,6 +848,13 @@ class EightySixItem(TenantScoped):
     class Meta:
         ordering = ["item_name"]
         indexes = [models.Index(fields=["location", "state"])]
+        constraints = [
+            # Without this, concurrent get_or_create calls from two tablets
+            # produce duplicate boards for the same item.
+            models.UniqueConstraint(
+                fields=["shift", "item_name"], name="uniq_86_item_per_shift"
+            )
+        ]
 
     def set_state(self, new_state: str, actor=None, reason: str = "") -> None:
         before = self.state
@@ -637,18 +915,30 @@ class Incident(TenantScoped):
     manager_log_entry = models.ForeignKey(
         ManagerLogEntry, on_delete=models.SET_NULL, null=True, blank=True, related_name="incidents"
     )
+    resolved_by = models.ForeignKey(
+        USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="resolved_incidents"
+    )
     resolved_at = models.DateTimeField(null=True, blank=True)
+    resolution_notes = models.TextField(blank=True)
 
     class Meta:
         ordering = ["-created_at"]
         indexes = [models.Index(fields=["location", "state", "severity"])]
 
-    def resolve(self, actor=None) -> None:
+    def resolve(self, actor=None, notes: str = "") -> None:
         if self.state != ResolutionState.OPEN:
             raise DomainError("Only open incidents can be resolved.")
         self.state = ResolutionState.RESOLVED
+        self.resolved_by = actor
         self.resolved_at = timezone.now()
-        AuditEvent.record(self, AuditVerb.LOG_RESOLVED, actor=actor)
+        self.resolution_notes = notes
+        # The mirrored manager-log entry must not stay open behind the incident,
+        # or it carries forward to the next shift as a phantom follow-up.
+        if self.manager_log_entry_id and self.manager_log_entry.state == ResolutionState.OPEN:
+            self.manager_log_entry.resolve(actor=actor)
+            self.manager_log_entry.save()
+        AuditEvent.record(self, AuditVerb.INCIDENT_RESOLVED, actor=actor, meta={"notes": notes})
+        DomainEvent.record(self, "IncidentResolved", actor=actor)
 
     def __str__(self) -> str:
         return self.summary
@@ -679,18 +969,48 @@ class ServiceStandard(TenantScoped):
     version = models.PositiveIntegerField(default=1)
     is_active = models.BooleanField(default=True)
 
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["location", "name", "version"], name="uniq_service_standard_version"
+            )
+        ]
+
     def __str__(self) -> str:
         return self.name
 
 
 class TimingCheck(TenantScoped):
+    """One observation of a service standard on the floor."""
+
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="timing_checks")
     shift = models.ForeignKey(Shift, on_delete=models.CASCADE, related_name="timing_checks")
     standard = models.ForeignKey(ServiceStandard, on_delete=models.CASCADE, related_name="timing_checks")
+    station = models.ForeignKey(Station, on_delete=models.SET_NULL, null=True, blank=True)
     observed_seconds = models.PositiveIntegerField(null=True, blank=True)
     expected_seconds = models.PositiveIntegerField(null=True, blank=True)
+    note = models.CharField(max_length=240, blank=True)
     actor = models.ForeignKey(USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
     missed = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["shift", "missed"])]
+
+    def __str__(self) -> str:
+        return f"{self.standard}: {self.observed_seconds}s"
+
+    def evaluate(self) -> bool:
+        """Set `missed` from the pinned expectation. Returns True if missed."""
+        if self.expected_seconds is None:
+            self.expected_seconds = self.standard.threshold_seconds
+        self.missed = bool(
+            self.expected_seconds is not None
+            and self.observed_seconds is not None
+            and self.observed_seconds > self.expected_seconds
+        )
+        return self.missed
 
 
 class StandardMiss(TenantScoped):
@@ -699,7 +1019,12 @@ class StandardMiss(TenantScoped):
     standard = models.ForeignKey(ServiceStandard, on_delete=models.CASCADE, related_name="misses")
     timing_check = models.ForeignKey(TimingCheck, on_delete=models.SET_NULL, null=True, blank=True)
     station = models.ForeignKey(Station, on_delete=models.SET_NULL, null=True, blank=True)
+    over_by_seconds = models.PositiveIntegerField(default=0)
     reason = models.CharField(max_length=240, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["location", "standard", "-created_at"])]
 
 
 class HandoffPacket(TenantScoped):
@@ -717,19 +1042,40 @@ class HandoffDispatch(TenantScoped):
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="handoff_dispatches")
     packet = models.ForeignKey(HandoffPacket, on_delete=models.CASCADE, related_name="dispatches")
     idempotency_key = models.CharField(max_length=120)
-    channel = models.CharField(max_length=40, default="email")
+    channel = models.CharField(max_length=40, choices=DispatchChannel.choices, default=DispatchChannel.EMAIL)
     recipient = models.CharField(max_length=200)
-    status = models.CharField(max_length=40, default="pending")
+    status = models.CharField(max_length=40, choices=RunState.choices, default=RunState.PENDING)
     provider_response = models.JSONField(default=dict, blank=True)
     retry_count = models.PositiveIntegerField(default=0)
+    max_retries = models.PositiveIntegerField(default=5)
+    last_error = models.TextField(blank=True)
     dispatched_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
+        ordering = ["-created_at"]
         constraints = [
             models.UniqueConstraint(
                 fields=["packet", "idempotency_key"], name="uniq_handoff_dispatch_idempotency"
             )
         ]
+        indexes = [models.Index(fields=["status", "created_at"])]
+
+    def __str__(self) -> str:
+        return f"{self.channel} -> {self.recipient} ({self.status})"
+
+    def mark_sent(self, response: dict[str, Any], actor=None) -> None:
+        self.status = RunState.SUCCEEDED
+        self.dispatched_at = timezone.now()
+        self.provider_response = response
+        self.last_error = ""
+        AuditEvent.record(
+            self, AuditVerb.HANDOFF_DISPATCHED, actor=actor, meta={"recipient": self.recipient}
+        )
+
+    def mark_failed(self, error: str) -> None:
+        self.retry_count += 1
+        self.last_error = error[:2000]
+        self.status = RunState.FAILED if self.retry_count >= self.max_retries else RunState.PENDING
 
 
 class Notification(TenantScoped):
@@ -752,6 +1098,10 @@ class Notification(TenantScoped):
     def is_read(self) -> bool:
         return self.read_at is not None
 
+    def mark_read(self, actor=None) -> None:
+        if self.read_at is None:
+            self.read_at = timezone.now()
+
 
 class NotificationPolicy(TenantScoped):
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="notification_policies")
@@ -760,15 +1110,54 @@ class NotificationPolicy(TenantScoped):
     version = models.PositiveIntegerField(default=1)
     is_active = models.BooleanField(default=True)
 
+    class Meta:
+        ordering = ["name"]
+
+    def __str__(self) -> str:
+        return self.name
+
 
 class EscalationRule(TenantScoped):
+    """Fires a notification when something stays unattended past a threshold."""
+
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="escalation_rules")
     name = models.CharField(max_length=160)
-    target = models.CharField(max_length=80)
+    target = models.CharField(max_length=80, choices=EscalationTarget.choices)
+    minimum_severity = models.PositiveSmallIntegerField(
+        choices=Priority.choices, default=Priority.MEDIUM
+    )
     threshold_minutes = models.PositiveIntegerField(default=15)
-    recipients = models.JSONField(default=list)
-    quiet_hours = models.JSONField(default=dict, blank=True)
+    recipient_tier = models.PositiveSmallIntegerField(
+        choices=CapabilityTier.choices, default=CapabilityTier.MANAGER
+    )
+    recipients = models.JSONField(
+        default=list, blank=True, help_text="Extra email addresses beyond the recipient tier."
+    )
+    quiet_hours = models.JSONField(
+        default=dict, blank=True, help_text='e.g. {"start": "23:00", "end": "07:00"}'
+    )
     is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name"]
+        indexes = [models.Index(fields=["location", "is_active", "target"])]
+
+    def __str__(self) -> str:
+        return f"{self.name} (+{self.threshold_minutes}m)"
+
+    def in_quiet_hours(self, moment: datetime) -> bool:
+        """Quiet hours are expressed in the venue's local wall clock."""
+        start_raw = (self.quiet_hours or {}).get("start")
+        end_raw = (self.quiet_hours or {}).get("end")
+        if not start_raw or not end_raw:
+            return False
+        local = moment.astimezone(ZoneInfo(self.location.timezone)).time()
+        start = time.fromisoformat(start_raw)
+        end = time.fromisoformat(end_raw)
+        if start <= end:
+            return start <= local < end
+        # Window wraps midnight (23:00 -> 07:00).
+        return local >= start or local < end
 
 
 class EscalationOccurrence(TenantScoped):
@@ -777,10 +1166,14 @@ class EscalationOccurrence(TenantScoped):
     target_type = models.CharField(max_length=80)
     target_id = models.CharField(max_length=80)
     threshold_minutes = models.PositiveIntegerField()
+    notified_count = models.PositiveIntegerField(default=0)
     fired_at = models.DateTimeField(default=timezone.now)
 
     class Meta:
+        ordering = ["-fired_at"]
         constraints = [
+            # One row per (rule, target, threshold) is what makes the sweep
+            # idempotent: re-running it cannot re-notify for the same crossing.
             models.UniqueConstraint(
                 fields=["rule", "target_type", "target_id", "threshold_minutes"],
                 name="uniq_escalation_threshold_crossing",
@@ -788,10 +1181,25 @@ class EscalationOccurrence(TenantScoped):
         ]
 
 
+def default_token_prefix() -> str:
+    """Unique-per-row default so the column can be added without a backfill."""
+    return secrets.token_hex(ApiToken.PREFIX_LENGTH // 2)
+
+
 class ApiToken(TenantScoped):
+    """Bearer credential for machine access, scoped to one location.
+
+    The plaintext secret is returned exactly once, at issue time; only its
+    SHA-256 digest is stored. A public prefix is kept in the clear so lookup is
+    an indexed hit rather than a scan-and-compare over every token.
+    """
+
+    PREFIX_LENGTH = 8
+
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="api_tokens")
     owner = models.ForeignKey(USER_MODEL, on_delete=models.CASCADE, related_name="api_tokens")
     name = models.CharField(max_length=120)
+    prefix = models.CharField(max_length=16, default=default_token_prefix)
     secret_hash = models.CharField(max_length=128)
     scopes = models.JSONField(default=list)
     expires_at = models.DateTimeField(null=True, blank=True)
@@ -799,79 +1207,195 @@ class ApiToken(TenantScoped):
     last_used_at = models.DateTimeField(null=True, blank=True)
     last_used_ip = models.GenericIPAddressField(null=True, blank=True)
 
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(fields=["prefix"], name="uniq_api_token_prefix"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.name} ({self.prefix}…)"
+
+    @staticmethod
+    def _digest(secret: str) -> str:
+        return hashlib.sha256(secret.encode()).hexdigest()
+
     @classmethod
-    def issue(cls, *, organization, location, owner, name: str, scopes: list[str]):
+    def issue(cls, *, location, owner, name: str, scopes: list[str], expires_at=None, actor=None):
+        for scope in scopes:
+            if scope not in ApiScope.values:
+                raise ValidationError({"scopes": f"Unknown scope: {scope}"})
+        prefix = secrets.token_hex(cls.PREFIX_LENGTH // 2)
         secret = secrets.token_urlsafe(32)
         token = cls.objects.create(
-            organization=organization,
+            organization=location.organization,
             location=location,
             owner=owner,
             name=name,
             scopes=scopes,
-            secret_hash=hashlib.sha256(secret.encode()).hexdigest(),
+            prefix=prefix,
+            expires_at=expires_at,
+            secret_hash=cls._digest(secret),
         )
-        return token, secret
+        AuditEvent.record(token, AuditVerb.TOKEN_ISSUED, actor=actor or owner, meta={"scopes": scopes})
+        return token, f"{prefix}.{secret}"
+
+    @property
+    def is_active(self) -> bool:
+        if self.revoked_at is not None:
+            return False
+        return not (self.expires_at and self.expires_at <= timezone.now())
 
     def matches(self, secret: str) -> bool:
-        return secrets.compare_digest(
-            self.secret_hash, hashlib.sha256(secret.encode()).hexdigest()
-        )
+        """Constant-time secret comparison. Does NOT imply the token is usable."""
+        return secrets.compare_digest(self.secret_hash, self._digest(secret))
+
+    def has_scope(self, scope: str) -> bool:
+        return scope in (self.scopes or [])
 
     def revoke(self, actor=None) -> None:
         self.revoked_at = timezone.now()
         AuditEvent.record(self, AuditVerb.TOKEN_REVOKED, actor=actor)
 
+    def mark_used(self, ip: str | None = None) -> None:
+        self.last_used_at = timezone.now()
+        self.last_used_ip = ip
+        self.save(update_fields=["last_used_at", "last_used_ip", "updated_at"])
+
 
 class IntegrationConnection(TenantScoped):
+    """Credentials for an outbound provider.
+
+    NOTE: `encrypted_secrets` is only actually encrypted if a KMS-backed field
+    is configured. Until then, treat this table as sensitive at rest and keep it
+    out of exports and support views.
+    """
+
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="integrations")
     provider = models.CharField(max_length=80)
-    status = models.CharField(max_length=40, default="configured")
+    status = models.CharField(
+        max_length=40, choices=IntegrationStatus.choices, default=IntegrationStatus.CONFIGURED
+    )
+    config = models.JSONField(default=dict, blank=True)
     encrypted_secrets = models.JSONField(default=dict, blank=True)
+    last_error = models.TextField(blank=True)
+    last_synced_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["provider"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["location", "provider"], name="uniq_integration_per_location"
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.provider} ({self.status})"
 
 
 class ImportRun(TenantScoped):
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="import_runs")
-    source = models.CharField(max_length=80)
-    status = models.CharField(max_length=40, default="pending")
+    source = models.CharField(max_length=80, choices=ImportSource.choices)
+    status = models.CharField(max_length=40, choices=RunState.choices, default=RunState.PENDING)
     idempotency_key = models.CharField(max_length=120)
     raw_snapshot = models.JSONField(default=dict, blank=True)
+    rows_read = models.PositiveIntegerField(default=0)
+    rows_applied = models.PositiveIntegerField(default=0)
+    errors = models.JSONField(default=list, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
     created_by = models.ForeignKey(USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            # Replaying the same upstream payload must not double-apply it.
+            models.UniqueConstraint(
+                fields=["location", "source", "idempotency_key"],
+                name="uniq_import_run_idempotency",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.source} import ({self.status})"
 
 
 class ExportRun(TenantScoped):
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="export_runs")
-    kind = models.CharField(max_length=80)
-    status = models.CharField(max_length=40, default="pending")
+    kind = models.CharField(max_length=80, choices=ExportKind.choices)
+    status = models.CharField(max_length=40, choices=RunState.choices, default=RunState.PENDING)
+    params = models.JSONField(default=dict, blank=True)
     artifact = models.FileField(upload_to="exports/%Y/%m/", null=True, blank=True)
+    row_count = models.PositiveIntegerField(default=0)
+    error = models.TextField(blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
     created_by = models.ForeignKey(USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["location", "kind", "-created_at"])]
+
+    def __str__(self) -> str:
+        return f"{self.kind} export ({self.status})"
 
 
 class ChecklistLibrary(TenantScoped):
+    """A reusable, versioned set of checklists an org can import into a location."""
+
     name = models.CharField(max_length=180)
     description = models.TextField(blank=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(fields=["organization", "name"], name="uniq_library_name_per_org")
+        ]
+
+    def __str__(self) -> str:
+        return self.name
 
 
 class LibraryTemplateVersion(TenantScoped):
     library = models.ForeignKey(ChecklistLibrary, on_delete=models.CASCADE, related_name="versions")
     version = models.PositiveIntegerField()
     payload = models.JSONField(default=dict)
+    notes = models.TextField(blank=True)
     published_at = models.DateTimeField(default=timezone.now)
 
     class Meta:
+        ordering = ["-version"]
         constraints = [
             models.UniqueConstraint(fields=["library", "version"], name="uniq_library_version")
         ]
 
+    def __str__(self) -> str:
+        return f"{self.library} v{self.version}"
+
 
 class TemplateImport(TenantScoped):
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="template_imports")
-    source_version = models.ForeignKey(LibraryTemplateVersion, on_delete=models.PROTECT)
+    source_version = models.ForeignKey(
+        LibraryTemplateVersion, on_delete=models.PROTECT, related_name="imports"
+    )
     actor = models.ForeignKey(USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
     created_templates = models.JSONField(default=list)
-    diverged = models.BooleanField(default=False)
+    diverged = models.BooleanField(
+        default=False,
+        help_text="Set once the location edits an imported template, so later library "
+        "versions do not silently overwrite local changes.",
+    )
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self) -> str:
+        return f"{self.source_version} -> {self.location}"
 
 
 class SupportAction(TenantScoped):
+    """Break-glass record: what a support operator did inside a tenant, and why."""
+
     actor = models.ForeignKey(USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
     location = models.ForeignKey(
         Location, on_delete=models.CASCADE, null=True, blank=True, related_name="support_actions"
@@ -879,6 +1403,13 @@ class SupportAction(TenantScoped):
     action = models.CharField(max_length=120)
     reason = models.TextField()
     metadata = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["location", "-created_at"])]
+
+    def __str__(self) -> str:
+        return f"{self.action} by {self.actor}"
 
 
 class DataRetentionPolicy(TenantScoped):
@@ -890,9 +1421,23 @@ class DataRetentionPolicy(TenantScoped):
     audit_days = models.PositiveIntegerField(default=2555)
     exports_days = models.PositiveIntegerField(default=90)
     temperature_log_days = models.PositiveIntegerField(default=1095)
+    last_applied_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name_plural = "data retention policies"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["location"], name="uniq_retention_policy_per_location"
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"Retention for {self.location or self.organization}"
 
 
 class OfflineReplayConflict(TenantScoped):
+    """A queued offline mutation that could not be applied on replay."""
+
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="offline_conflicts")
     actor = models.ForeignKey(USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
     idempotency_key = models.CharField(max_length=120)
@@ -901,15 +1446,61 @@ class OfflineReplayConflict(TenantScoped):
     target_id = models.CharField(max_length=80)
     request_payload = models.JSONField(default=dict)
     preserved_evidence_ids = models.JSONField(default=list)
+    detail = models.TextField(blank=True)
+    resolved_by = models.ForeignKey(
+        USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="resolved_conflicts"
+    )
     resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["location", "resolved_at"])]
+
+    def __str__(self) -> str:
+        return f"{self.kind} on {self.target_type}#{self.target_id}"
+
+
+class AppendOnlyViolation(Exception):
+    """Raised on any attempt to mutate or remove an append-only record."""
+
+
+class AppendOnlyQuerySet(models.QuerySet):
+    """Blocks the bulk paths that a delete() override on the model misses.
+
+    Model.delete() is never consulted by QuerySet.delete() or by cascades, so
+    the override alone left `AuditEvent.objects.all().delete()` working.
+    """
+
+    def delete(self):
+        raise AppendOnlyViolation(f"{self.model.__name__} is append-only.")
+
+    def update(self, **kwargs):
+        raise AppendOnlyViolation(f"{self.model.__name__} is append-only.")
+
+    def purge_for_retention(self, before):
+        """The one sanctioned removal path, used by the retention job.
+
+        Calls straight through to the base delete: self.filter() returns another
+        AppendOnlyQuerySet, whose delete() would refuse.
+        """
+        return models.QuerySet.delete(self.filter(created_at__lt=before))
 
 
 class AuditEvent(TimeStamped):
+    """Immutable record of who did what.
+
+    Retention is enforced by a scheduled job using the raw SQL escape hatch in
+    shifts.tasks, not by application code paths that could be reached from a
+    request. Deployments should additionally withhold DELETE on this table from
+    the application's database role -- application-level guards are a safety
+    net, not a security boundary.
+    """
+
     organization = models.ForeignKey(
-        Organization, on_delete=models.CASCADE, related_name="audit_events", null=True, blank=True
+        Organization, on_delete=models.PROTECT, related_name="audit_events", null=True, blank=True
     )
     location = models.ForeignKey(
-        Location, on_delete=models.CASCADE, related_name="audit_events", null=True, blank=True
+        Location, on_delete=models.PROTECT, related_name="audit_events", null=True, blank=True
     )
     actor = models.ForeignKey(USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
     verb = models.CharField(max_length=60, choices=AuditVerb.choices)
@@ -917,16 +1508,22 @@ class AuditEvent(TimeStamped):
     target_id = models.CharField(max_length=80)
     meta = models.JSONField(default=dict, blank=True)
 
+    objects = AppendOnlyQuerySet.as_manager()
+
     class Meta:
         ordering = ["-created_at"]
-        indexes = [models.Index(fields=["location", "-created_at"])]
+        indexes = [
+            models.Index(fields=["location", "-created_at"]),
+            models.Index(fields=["target_type", "target_id"]),
+            models.Index(fields=["verb", "-created_at"]),
+        ]
 
     @classmethod
     def record(cls, obj, verb: str, actor=None, meta: dict[str, Any] | None = None):
         return cls.objects.create(
             organization=getattr(obj, "organization", None),
             location=getattr(obj, "location", None),
-            actor=actor,
+            actor=actor if getattr(actor, "is_authenticated", False) else None,
             verb=verb,
             target_type=obj.__class__.__name__,
             target_id=str(obj.pk),
@@ -934,7 +1531,12 @@ class AuditEvent(TimeStamped):
         )
 
     def delete(self, *args, **kwargs):
-        raise NotImplementedError("AuditEvent is append-only.")
+        raise AppendOnlyViolation("AuditEvent is append-only.")
+
+    def save(self, *args, **kwargs):
+        if self.pk is not None:
+            raise AppendOnlyViolation("AuditEvent is append-only; it cannot be edited.")
+        return super().save(*args, **kwargs)
 
 
 class DomainEvent(TimeStamped):
@@ -988,11 +1590,14 @@ class OutboxEvent(TimeStamped):
     payload = models.JSONField(default=dict, blank=True)
     state = models.CharField(max_length=20, choices=OutboxState.choices, default=OutboxState.PENDING)
     attempts = models.PositiveIntegerField(default=0)
+    max_attempts = models.PositiveIntegerField(default=8)
     next_attempt_at = models.DateTimeField(default=timezone.now)
     locked_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.TextField(blank=True)
 
+    class Meta:
+        ordering = ["next_attempt_at"]
+        indexes = [models.Index(fields=["state", "next_attempt_at"])]
 
-def aware_datetime(value: datetime) -> datetime:
-    if timezone.is_aware(value):
-        return value
-    return timezone.make_aware(value)
+    def backoff_seconds(self) -> int:
+        return min(2 ** self.attempts, 3600)
