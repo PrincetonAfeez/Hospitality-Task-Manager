@@ -232,6 +232,8 @@ class AuditVerb(models.TextChoices):
     INTEGRATION_CONFIGURED = "integration.configured", "Integration configured"
     RETENTION_APPLIED = "retention.applied", "Retention policy applied"
     SUPPORT_ACTION = "support.action", "Support action taken"
+    OFFLINE_CONFLICT = "offline.conflict", "Offline replay conflict recorded"
+    OFFLINE_CONFLICT_RESOLVED = "offline.conflict_resolved", "Offline replay conflict resolved"
 
 
 class ConflictKind(models.TextChoices):
@@ -244,6 +246,9 @@ class OutboxState(models.TextChoices):
     PENDING = "pending", "Pending"
     PROCESSING = "processing", "Processing"
     SENT = "sent", "Sent"
+    #: Published successfully, but nothing was subscribed. Distinct from SENT so
+    #: "delivered" cannot be confused with "dropped on the floor".
+    NO_SUBSCRIBER = "no_subscriber", "No subscriber"
     FAILED = "failed", "Failed"
 
 
@@ -295,3 +300,6 @@ class ApiScope(models.TextChoices):
     READ_LOG = "log:read", "Read manager log"
     WRITE_LOG = "log:write", "Write manager log"
     READ_EXPORTS = "exports:read", "Read exports"
+    READ_LOCATIONS = "locations:read", "Read locations"
+    READ_NOTIFICATIONS = "notifications:read", "Read notifications"
+    WRITE_NOTIFICATIONS = "notifications:write", "Clear notifications"

@@ -270,7 +270,9 @@ class OutboxLeaseTests(TestCase):
         result = drain_outbox()
         event.refresh_from_db()
         self.assertEqual(result["reclaimed"], 1)
-        self.assertEqual(event.state, OutboxState.SENT)
+        # Reclaimed and processed. No webhook is configured here, so it lands in
+        # NO_SUBSCRIBER rather than SENT -- the point is that it moved at all.
+        self.assertEqual(event.state, OutboxState.NO_SUBSCRIBER)
 
     def test_event_within_its_lease_is_left_alone(self):
         event = OutboxEvent.objects.create(

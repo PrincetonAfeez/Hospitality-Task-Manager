@@ -6,6 +6,7 @@ lock before mutating it. See `locked()` for the caveat about SQLite.
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import logging
 from datetime import timedelta
@@ -14,7 +15,7 @@ from typing import Iterable
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Prefetch, Q
 from django.utils import timezone
 from django.utils.text import slugify
@@ -44,10 +45,13 @@ from .enums import (
     TaskState,
 )
 from .evidence import validate_evidence
+from django.db import models
+
 from .models import (
     ApiToken,
     AppliedMutation,
     AuditEvent,
+    AvailabilityEvent,
     ChecklistTemplate,
     DomainError,
     DomainEvent,
@@ -89,10 +93,17 @@ def locked(queryset):
     no-op rather than an error. Calling it unconditionally created the illusion
     of serialised writes in the default local setup. Concurrency is only truly
     guaranteed on PostgreSQL.
+
+    `of=("self",)` locks only the base table's rows. Without it, PostgreSQL
+    refuses the whole statement when the queryset select_relates a nullable FK
+    ("FOR UPDATE cannot be applied to the nullable side of an outer join") --
+    and it is not this function's business to lock joined rows anyway.
     """
-    if settings.DB_SUPPORTS_ROW_LOCKING:
-        return queryset.select_for_update()
-    return queryset
+    if not settings.DB_SUPPORTS_ROW_LOCKING:
+        return queryset
+    if connection.features.has_select_for_update_of:
+        return queryset.select_for_update(of=("self",))
+    return queryset.select_for_update()
 
 
 # --- Materialisation --------------------------------------------------------
@@ -606,11 +617,23 @@ def freeze_handoff_packet(shift: Shift, actor=None) -> HandoffPacket:
     return packet
 
 
+def dispatch_idempotency_key(packet: HandoffPacket, channel: str, recipient: str) -> str:
+    """A fixed-width key for (packet, channel, recipient, freeze time).
+
+    The composite is hashed rather than concatenated: `recipient` alone is 200
+    chars, so the plain string overflowed the 120-char column. SQLite accepted
+    the oversized value silently, PostgreSQL raised DataError -- so the bug was
+    invisible until the suite ran on the database we actually deploy on.
+    """
+    material = f"{packet.pk}:{channel}:{recipient}:{packet.frozen_at.isoformat()}"
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
 def queue_handoff_dispatch(
     *, packet: HandoffPacket, recipient: str, channel: str, actor=None
 ) -> HandoffDispatch:
     """Queue a delivery. The idempotency key makes re-queuing a no-op."""
-    key = f"{packet.pk}:{channel}:{recipient}:{packet.frozen_at.isoformat()}"
+    key = dispatch_idempotency_key(packet, channel, recipient)
     with transaction.atomic():
         dispatch, created = HandoffDispatch.objects.get_or_create(
             packet=packet,
@@ -769,10 +792,22 @@ def _escalation_targets(rule: EscalationRule, cutoff):
             created_at__lt=cutoff,
         )
     if rule.target == EscalationTarget.EIGHTY_SIX_ITEM:
-        return EightySixItem.objects.filter(
-            location=rule.location,
-            state=AvailabilityState.EIGHTY_SIXED,
-            created_at__lt=cutoff,
+        # Measure from when the item was actually 86'd, not when its row was
+        # created: an item opened at 4pm and 86'd at 9pm was instantly "overdue"
+        # because created_at was five hours old.
+        eighty_sixed_at = (
+            AvailabilityEvent.objects.filter(
+                item=models.OuterRef("pk"), after_state=AvailabilityState.EIGHTY_SIXED
+            )
+            .order_by("-created_at")
+            .values("created_at")[:1]
+        )
+        return (
+            EightySixItem.objects.filter(
+                location=rule.location, state=AvailabilityState.EIGHTY_SIXED
+            )
+            .annotate(eighty_sixed_at=models.Subquery(eighty_sixed_at))
+            .filter(eighty_sixed_at__lt=cutoff)
         )
     return TaskInstance.objects.none()
 
@@ -797,7 +832,7 @@ def drain_outbox(limit: int = 100, now=None) -> dict[str, int]:
     """
     now = now or timezone.now()
     reclaimed = reclaim_stalled_outbox_events(now)
-    sent = failed = 0
+    sent = failed = undelivered = 0
     ids = list(
         OutboxEvent.objects.filter(
             state=OutboxState.PENDING, next_attempt_at__lte=now
@@ -812,7 +847,7 @@ def drain_outbox(limit: int = 100, now=None) -> dict[str, int]:
             event.locked_at = timezone.now()
             event.save(update_fields=["state", "locked_at", "updated_at"])
         try:
-            publish_outbox_event(event)
+            delivered = publish_outbox_event(event)
         except Exception as exc:  # noqa: BLE001 - the outbox must survive any handler
             logger.exception("Outbox publish failed for event %s", event_id)
             event.attempts += 1
@@ -829,24 +864,37 @@ def drain_outbox(limit: int = 100, now=None) -> dict[str, int]:
             )
             failed += 1
         else:
-            event.state = OutboxState.SENT
+            # SENT must mean "a subscriber received this". With no integration
+            # configured the event was still marked SENT, which read as delivery
+            # while the event went nowhere.
+            event.state = OutboxState.SENT if delivered else OutboxState.NO_SUBSCRIBER
             event.locked_at = None
             event.last_error = ""
             event.save(update_fields=["state", "locked_at", "last_error", "updated_at"])
-            sent += 1
-    return {"sent": sent, "failed": failed, "reclaimed": reclaimed}
+            if delivered:
+                sent += 1
+            else:
+                undelivered += 1
+    return {
+        "sent": sent,
+        "failed": failed,
+        "reclaimed": reclaimed,
+        "no_subscriber": undelivered,
+    }
 
 
-def publish_outbox_event(event: OutboxEvent) -> None:
+def publish_outbox_event(event: OutboxEvent) -> int:
     """Deliver one event to configured webhook integrations.
 
-    Kept deliberately small: the transport is the part deployments swap out.
+    Returns the number of subscribers delivered to. Kept deliberately small: the
+    transport is the part deployments swap out.
     """
     integrations = IntegrationConnection.objects.filter(
         organization=event.organization,
         status=IntegrationStatus.CONNECTED,
         provider="webhook",
     )
+    delivered = 0
     for integration in integrations:
         logger.info(
             "outbox.publish event=%s type=%s -> %s",
@@ -854,6 +902,8 @@ def publish_outbox_event(event: OutboxEvent) -> None:
             event.event_type,
             integration.config.get("url", "<unset>"),
         )
+        delivered += 1
+    return delivered
 
 
 # --- Offline replay ---------------------------------------------------------
@@ -862,7 +912,14 @@ def publish_outbox_event(event: OutboxEvent) -> None:
 def preserve_offline_conflict(
     *, location, organization=None, actor, target, idempotency_key: str, payload: dict, evidence_ids: list[int], kind: str = ConflictKind.STALE_AND_ILLEGAL, detail: str = ""
 ):
-    return OfflineReplayConflict.objects.create(
+    """Record work that could not be replayed, and tell a manager about it.
+
+    The row alone was not enough: nothing notified anyone and nothing displayed
+    it, while the client told the operator their work had been "saved for a
+    manager to review". A conflict nobody is told about is a silent drop with
+    extra steps.
+    """
+    conflict = OfflineReplayConflict.objects.create(
         organization=organization or location.organization,
         location=location,
         actor=actor,
@@ -874,6 +931,39 @@ def preserve_offline_conflict(
         preserved_evidence_ids=evidence_ids,
         detail=detail,
     )
+    notify_managers(
+        location,
+        NotificationVerb.ESCALATED,
+        actor,
+        conflict,
+        f"Offline work could not be applied: {target} ({detail})",
+    )
+    AuditEvent.record(
+        conflict, AuditVerb.OFFLINE_CONFLICT, actor=actor, meta={"detail": detail, "kind": kind}
+    )
+    return conflict
+
+
+def resolve_offline_conflict(conflict: OfflineReplayConflict, actor=None, note: str = "") -> OfflineReplayConflict:
+    """Close out a conflict a manager has adjudicated.
+
+    resolved_by/resolved_at existed from the start and were never written by
+    anything.
+    """
+    with transaction.atomic():
+        conflict = locked(OfflineReplayConflict.objects.filter(pk=conflict.pk)).get()
+        require_tier(actor, conflict.location, CapabilityTier.MANAGER)
+        if conflict.resolved_at is not None:
+            raise DomainError("This conflict is already resolved.")
+        conflict.resolved_by = actor
+        conflict.resolved_at = timezone.now()
+        if note:
+            conflict.detail = f"{conflict.detail}\nResolved: {note}"[:2000]
+        conflict.save()
+        AuditEvent.record(
+            conflict, AuditVerb.OFFLINE_CONFLICT_RESOLVED, actor=actor, meta={"note": note}
+        )
+    return conflict
 
 
 OFFLINE_ACTIONS = {"start", "complete", "skip"}
@@ -1215,6 +1305,7 @@ def import_library_template(*, location, actor, source_version: LibraryTemplateV
     with transaction.atomic():
         created: list[int] = []
         diverged_items: list[str] = []
+        adopted_items: list[str] = []
         for checklist_payload in source_version.payload.get("checklists", []):
             checklist, was_created = ChecklistTemplate.objects.update_or_create(
                 location=location,
@@ -1229,6 +1320,7 @@ def import_library_template(*, location, actor, source_version: LibraryTemplateV
             if was_created:
                 created.append(checklist.pk)
 
+            seen_keys: set[str] = set()
             for item_payload in checklist_payload.get("items", []):
                 # Key on a stable external id, not the title: keying on title
                 # meant a locally renamed item was not recognised on re-import,
@@ -1236,6 +1328,20 @@ def import_library_template(*, location, actor, source_version: LibraryTemplateV
                 external_key = str(
                     item_payload.get("key") or slugify(item_payload["title"])
                 )[:120]
+                if not external_key:
+                    raise DomainError(
+                        f"Library item {item_payload['title']!r} has no usable key."
+                    )
+                if external_key in seen_keys:
+                    # Two payload items collapsing to one key used to mean the
+                    # second silently overwrote the first: two items in, one out,
+                    # no error. Refuse the import instead of losing an item.
+                    raise DomainError(
+                        f"Library version {source_version} has two items with key "
+                        f"{external_key!r} in checklist {checklist_payload['name']!r}. "
+                        "Give them explicit distinct 'key' values."
+                    )
+                seen_keys.add(external_key)
                 values = {
                     "title": item_payload["title"],
                     "description": item_payload.get("description", ""),
@@ -1250,6 +1356,29 @@ def import_library_template(*, location, actor, source_version: LibraryTemplateV
                 existing = TemplateItem.objects.filter(
                     checklist=checklist, external_key=external_key
                 ).first()
+
+                if existing is None:
+                    # A hand-made item carries no external_key, so keying purely
+                    # on it created a second copy alongside the operator's. Adopt
+                    # a same-titled unkeyed item on first import instead.
+                    existing = TemplateItem.objects.filter(
+                        checklist=checklist, external_key="", title=values["title"]
+                    ).first()
+                    if existing is not None:
+                        existing.external_key = external_key
+                        # If the operator's copy already matches the library
+                        # exactly, the library can keep managing it. If it does
+                        # not, leave the hash empty: that marks the content as
+                        # theirs, so no later version overwrites it.
+                        if existing.current_content_hash() == incoming_hash:
+                            existing.imported_content_hash = incoming_hash
+                        else:
+                            existing.imported_content_hash = ""
+                        existing.save(
+                            update_fields=["external_key", "imported_content_hash", "updated_at"]
+                        )
+                        adopted_items.append(existing.title)
+                        continue
 
                 if existing is None:
                     TemplateItem.objects.create(
@@ -1284,7 +1413,11 @@ def import_library_template(*, location, actor, source_version: LibraryTemplateV
             record,
             AuditVerb.TEMPLATE_IMPORTED,
             actor=actor,
-            meta={"diverged": bool(diverged_items), "skipped": diverged_items},
+            meta={
+                "diverged": bool(diverged_items),
+                "skipped": diverged_items,
+                "adopted": adopted_items,
+            },
         )
     return record
 
@@ -1305,25 +1438,35 @@ def record_support_action(*, actor, location, action: str, reason: str, metadata
     return record
 
 
-def _purge_files(queryset, field_name: str) -> int:
+def _purge_files(queryset, field_name: str, chunk_size: int = 500) -> int:
     """Delete stored files before their rows.
 
     Django never removes the underlying file when a model with a FileField is
     deleted, so retention was reporting rows purged while every "deleted"
     evidence photo stayed on disk indefinitely.
+
+    Streamed in chunks and projected to just (pk, path): a year of evidence is
+    hundreds of thousands of rows, and hydrating full model instances to reach
+    one field would pull the whole table into memory.
     """
     removed = 0
-    for obj in queryset.exclude(**{field_name: ""}).exclude(**{f"{field_name}__isnull": True}).iterator():
-        file_field = getattr(obj, field_name)
-        if not file_field:
+    storage = queryset.model._meta.get_field(field_name).storage
+    rows = (
+        queryset.exclude(**{field_name: ""})
+        .exclude(**{f"{field_name}__isnull": True})
+        .values_list("pk", field_name)
+        .iterator(chunk_size=chunk_size)
+    )
+    for pk, name in rows:
+        if not name:
             continue
         try:
-            file_field.delete(save=False)
+            storage.delete(name)
             removed += 1
-        except (OSError, ValueError):
+        except (OSError, ValueError, NotImplementedError):
             # A missing or unreachable blob must not stop the row purge; the
             # point of retention is that the row goes away.
-            logger.exception("Retention could not delete %s for %s", field_name, obj.pk)
+            logger.exception("Retention could not delete %s for %s", field_name, pk)
     return removed
 
 

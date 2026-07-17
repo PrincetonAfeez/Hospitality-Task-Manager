@@ -17,6 +17,23 @@ from .enums import EvidenceKind, EvidenceStatus
 
 logger = logging.getLogger(__name__)
 
+#: HEIC is the iPhone camera default, and iPhones are what a floor runs on.
+#: Pillow cannot decode it alone, so the allowlist advertised a format every
+#: upload would be rejected for; pillow-heif registers the opener.
+try:  # pragma: no cover - exercised implicitly by every HEIF upload
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+except ImportError:  # pragma: no cover
+    logger.warning("pillow-heif is not installed; HEIC/HEIF evidence will be rejected.")
+
+_MIME_BY_FORMAT = {
+    "JPEG": "image/jpeg",
+    "PNG": "image/png",
+    "WEBP": "image/webp",
+    "HEIF": "image/heic",
+}
+
 
 @dataclass(frozen=True)
 class EvidenceCheck:
@@ -48,6 +65,7 @@ def _validate_image(file) -> EvidenceCheck:
         )
     try:
         from PIL import Image, UnidentifiedImageError
+        from PIL.Image import DecompressionBombError
     except ImportError:  # pragma: no cover - Pillow is a hard requirement
         logger.warning("Pillow unavailable; accepting image evidence unverified.")
         return EvidenceCheck(status=EvidenceStatus.VALIDATED)
@@ -55,8 +73,18 @@ def _validate_image(file) -> EvidenceCheck:
     try:
         file.seek(0)
         with Image.open(file) as img:
-            img.verify()
             fmt = (img.format or "").upper()
+            pixels = (img.width or 0) * (img.height or 0)
+            # A few hundred KB of PNG can declare a multi-gigapixel canvas.
+            # Pillow's own default only warns; refuse outright.
+            if pixels > settings.EVIDENCE_MAX_PIXELS:
+                return _reject(
+                    f"Image declares {pixels} pixels; the limit is "
+                    f"{settings.EVIDENCE_MAX_PIXELS}."
+                )
+            img.verify()
+    except DecompressionBombError:
+        return _reject("Image is too large to decode safely.")
     except (UnidentifiedImageError, OSError, ValueError):
         return _reject("Upload is not a readable image.")
     finally:
@@ -68,7 +96,7 @@ def _validate_image(file) -> EvidenceCheck:
     if fmt not in settings.EVIDENCE_ALLOWED_IMAGE_FORMATS:
         allowed = ", ".join(sorted(settings.EVIDENCE_ALLOWED_IMAGE_FORMATS))
         return _reject(f"Image format {fmt or 'unknown'} is not allowed. Allowed: {allowed}.")
-    return EvidenceCheck(status=EvidenceStatus.VALIDATED, content_type=f"image/{fmt.lower()}")
+    return EvidenceCheck(status=EvidenceStatus.VALIDATED, content_type=_MIME_BY_FORMAT.get(fmt, f"image/{fmt.lower()}"))
 
 
 def validate_evidence(*, kind: str, file=None, numeric_value=None, text_value: str = "") -> EvidenceCheck:

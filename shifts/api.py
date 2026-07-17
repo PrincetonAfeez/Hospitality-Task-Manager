@@ -149,7 +149,8 @@ class ReasonSerializer(serializers.Serializer):
 class LocationViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = LocationSerializer
     permission_classes = [HasScope]
-    required_scope_map = {"read": ApiScope.READ_TASKS}
+    # Its own scope: gating locations behind tasks:read conflated two things.
+    required_scope_map = {"read": ApiScope.READ_LOCATIONS}
 
     def get_queryset(self):
         return accessible_locations(self.request.user).order_by("-created_at")
@@ -281,10 +282,18 @@ class ManagerLogViewSet(
 
 
 class NotificationViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
-    """Read and clear notifications. Nothing could set read_at before."""
+    """Read and clear notifications.
+
+    Scope-gated like every other token-reachable endpoint: bare IsAuthenticated
+    let a tasks:read token read and clear a user's notifications.
+    """
 
     serializer_class = NotificationSerializer
-    permission_classes = [IsAuthenticated]
+    permission_classes = [HasScope]
+    required_scope_map = {
+        "read": ApiScope.READ_NOTIFICATIONS,
+        "write": ApiScope.WRITE_NOTIFICATIONS,
+    }
 
     def get_queryset(self):
         return Notification.objects.filter(recipient=self.request.user).order_by("-created_at")

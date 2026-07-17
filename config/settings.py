@@ -49,10 +49,27 @@ else:
 
 ALLOWED_HOSTS = env("ALLOWED_HOSTS") or (["127.0.0.1", "localhost"] if IS_DEV else [])
 
+def _origin_for_host(host: str) -> str | None:
+    """Turn an ALLOWED_HOSTS entry into a valid CSRF origin, or None.
+
+    ALLOWED_HOSTS uses a leading dot for subdomain wildcards; CSRF_TRUSTED_ORIGINS
+    wants an explicit scheme and `*`. Formatting the host verbatim produced
+    "https://.example.com", which is not a valid origin and silently matches
+    nothing -- so the setting appeared present while doing nothing.
+    """
+    if host in ("127.0.0.1", "localhost"):
+        return None
+    if host == "*":
+        return None  # Cannot be expressed as a trusted origin; must be explicit.
+    if host.startswith("."):
+        return f"https://*{host}"
+    return f"https://{host}"
+
+
 # Required for cross-origin POSTs once TLS terminates at a proxy: Django 4+
 # checks Origin against this list, so every form 403s without it.
 CSRF_TRUSTED_ORIGINS = env("CSRF_TRUSTED_ORIGINS", default=[]) or [
-    f"https://{host}" for host in ALLOWED_HOSTS if host not in ("127.0.0.1", "localhost", "*")
+    origin for origin in (_origin_for_host(h) for h in ALLOWED_HOSTS) if origin
 ]
 
 INSTALLED_APPS = [
@@ -163,7 +180,11 @@ X_FRAME_OPTIONS = "DENY"
 # Evidence uploads are the only large bodies we accept; cap them well below the
 # default 2.5MB in-memory threshold's cousin so a tablet cannot OOM a worker.
 EVIDENCE_MAX_BYTES = env("EVIDENCE_MAX_BYTES")
+# HEIF requires pillow-heif (see shifts/evidence.py); it is a hard dependency
+# because HEIC is what an iPhone camera produces by default.
 EVIDENCE_ALLOWED_IMAGE_FORMATS = {"JPEG", "PNG", "HEIF", "WEBP"}
+# Guards against decompression bombs: a small file declaring a huge canvas.
+EVIDENCE_MAX_PIXELS = env("EVIDENCE_MAX_PIXELS", default=50_000_000)
 DATA_UPLOAD_MAX_MEMORY_SIZE = EVIDENCE_MAX_BYTES + (1024 * 1024)
 FILE_UPLOAD_MAX_MEMORY_SIZE = 2 * 1024 * 1024
 DATA_UPLOAD_MAX_NUMBER_FIELDS = 500

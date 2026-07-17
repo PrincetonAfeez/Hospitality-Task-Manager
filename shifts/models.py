@@ -116,13 +116,30 @@ class TenantScoped(TimeStamped):
             }
         )
 
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        instance = super().from_db(db, field_names, values)
+        # Remember the tenancy we loaded with, so save() can tell whether this
+        # write is trying to move the row to a different location.
+        instance._loaded_location_id = getattr(instance, "location_id", None)
+        instance._loaded_organization_id = instance.organization_id
+        return instance
+
     def _reconcile_tenant(self) -> bool:
         """Return True if organization was derived from the location.
 
-        Cost matters: this runs on every write. Inserts are always verified --
-        that is where a mismatch is introduced -- but an update only pays for a
-        check when `location` is already loaded, so a plain field update does
-        not fetch the location just to re-prove an invariant it cannot break.
+        This runs on every write, so it must not fetch the location just to
+        re-prove an invariant the write cannot break. It verifies when the
+        tenancy could actually be wrong:
+
+        * on insert -- nothing is established yet;
+        * when location_id or organization_id differs from what was loaded --
+          the caller is moving the row;
+        * when `location` is already in the instance cache -- the check is free.
+
+        The middle case matters: Django does not clear fields_cache when you
+        assign `location_id` directly, so a cache-only check silently accepted
+        `row.location_id = other_tenants_location.id`.
         """
         try:
             self._meta.get_field("location")
@@ -135,16 +152,30 @@ class TenantScoped(TimeStamped):
             self.organization_id = self.location.organization_id
             return True
 
-        cached = self._state.fields_cache.get("location")
-        if cached is not None:
-            if cached.organization_id != self.organization_id:
+        loaded_location_id = getattr(self, "_loaded_location_id", None)
+        loaded_organization_id = getattr(self, "_loaded_organization_id", None)
+        tenancy_moved = (
+            self.location_id != loaded_location_id
+            or self.organization_id != loaded_organization_id
+        )
+
+        if not self._state.adding and not tenancy_moved:
+            cached = self._state.fields_cache.get("location")
+            if cached is not None and cached.organization_id != self.organization_id:
                 self._tenant_mismatch(cached.organization_id)
             return False
 
-        if self._state.adding:
-            location_org_id = self.location.organization_id
-            if location_org_id != self.organization_id:
-                self._tenant_mismatch(location_org_id)
+        # Insert, or a move: resolve the authoritative organization for this
+        # location. `location` may be a stale cache entry, so read the column.
+        location_org_id = (
+            Location.objects.filter(pk=self.location_id)
+            .values_list("organization_id", flat=True)
+            .first()
+        )
+        if location_org_id is None:
+            raise ValidationError({"location": f"Location {self.location_id} does not exist."})
+        if location_org_id != self.organization_id:
+            self._tenant_mismatch(location_org_id)
         return False
 
     def clean(self) -> None:
@@ -156,7 +187,10 @@ class TenantScoped(TimeStamped):
         update_fields = kwargs.get("update_fields")
         if derived and update_fields is not None and "organization" not in update_fields:
             kwargs["update_fields"] = list(update_fields) + ["organization"]
-        return super().save(*args, **kwargs)
+        super().save(*args, **kwargs)
+        # This row's tenancy is now what is on disk.
+        self._loaded_location_id = getattr(self, "location_id", None)
+        self._loaded_organization_id = self.organization_id
 
 
 class Location(TenantScoped):
@@ -358,8 +392,20 @@ class TemplateItem(TenantScoped):
         return self.content_hash({field: getattr(self, field) for field in self.LIBRARY_OWNED_FIELDS})
 
     def has_local_edits(self) -> bool:
-        if not self.imported_content_hash:
+        """Whether the location owns this item's content rather than the library.
+
+        Three cases, and the middle one is easy to get wrong:
+
+        * no external_key -- not library-linked at all; imports never touch it.
+        * external_key but no imported hash -- adopted from an item the operator
+          had already written by hand. The library has never owned this content,
+          so it must not be overwritten.
+        * external_key and a hash -- library-managed; edited iff it has drifted.
+        """
+        if not self.external_key:
             return False
+        if not self.imported_content_hash:
+            return True
         return self.current_content_hash() != self.imported_content_hash
 
 

@@ -17,6 +17,11 @@ urlpatterns = [
     path("shifts/<int:shift_id>/handoff/freeze/", views.freeze_handoff, name="freeze_handoff"),
     path("shifts/<int:shift_id>/handoff/send/", views.send_handoff, name="send_handoff"),
     path("logs/<int:entry_id>/resolve/", views.resolve_log, name="resolve_log"),
+    path(
+        "conflicts/<int:conflict_id>/resolve/",
+        views.resolve_conflict,
+        name="resolve_conflict",
+    ),
     path("tasks/<int:task_id>/<str:action>/", views.task_action, name="task_action"),
     # Must stay last: <str:action> matches "log", "86", "incidents" and
     # "handoff" too, and previously sat above those literal routes -- so every

@@ -11,7 +11,7 @@ from .enums import (
     TERMINAL_SHIFT_STATES,
     TaskState,
 )
-from .models import EvidenceArtifact, ManagerLogEntry, Shift, TaskInstance
+from .models import EvidenceArtifact, ManagerLogEntry, OfflineReplayConflict, Shift, TaskInstance
 from .policies import can_manage, station_ids_for
 
 #: States a manager may reopen from; mirrors TaskInstance.reopen's guard.
@@ -111,4 +111,10 @@ def dashboard_context(user, location, shift):
         "can_manage": can_manage(user, location),
         "unread_count": user.notifications.filter(location=location, read_at__isnull=True).count(),
         "reopenable_states": REOPENABLE_STATES,
+        # Offline work that could not be replayed. Without a surface, these rows
+        # accumulated unseen while the client told operators a manager would
+        # review them.
+        "offline_conflicts": OfflineReplayConflict.objects.filter(
+            location=location, resolved_at__isnull=True
+        ).select_related("actor")[:10],
     }

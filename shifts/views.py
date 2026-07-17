@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 from functools import wraps
 
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied, ValidationError
@@ -20,7 +21,14 @@ from .forms import (
     ReasonForm,
     ShiftActionForm,
 )
-from .models import DomainError, Location, ManagerLogEntry, Shift, TaskInstance
+from .models import (
+    DomainError,
+    Location,
+    ManagerLogEntry,
+    OfflineReplayConflict,
+    Shift,
+    TaskInstance,
+)
 from .policies import (
     InsufficientTier,
     NotAMember,
@@ -41,6 +49,7 @@ from .services import (
     reject_task_evidence,
     reopen_task,
     resolve_log_entry,
+    resolve_offline_conflict,
     skip_task,
     start_task,
     transition_shift,
@@ -62,6 +71,14 @@ SHIFT_ACTION_TIERS = {
 }
 
 TASK_ACTIONS = {"start", "complete", "verify", "skip", "reopen", "reject_evidence"}
+
+#: Headroom over EVIDENCE_MAX_BYTES for multipart boundaries and the other form
+#: fields riding alongside the file.
+_NON_FILE_BODY_ALLOWANCE = 1024 * 1024
+
+#: NOTE: this is a courtesy check, not a defence. A client can lie about
+#: Content-Length or stream without one. Cap the body at the reverse proxy
+#: (nginx client_max_body_size) as the real control.
 
 
 def _active_location(user, location_id=None):
@@ -177,6 +194,7 @@ def task_action(request: HttpRequest, task_id: int, action: str) -> HttpResponse
     if action == "start":
         start_task(task, actor=request.user)
     elif action == "complete":
+        _reject_oversized_body(request)
         _attach_inline_evidence(request, task)
         complete_task(task, actor=request.user)
     elif action == "verify":
@@ -194,6 +212,26 @@ def task_action(request: HttpRequest, task_id: int, action: str) -> HttpResponse
         else:
             reject_task_evidence(task, reason, actor=request.user)
     return redirect("shift_dashboard_location", location_id=task.location_id)
+
+
+def _reject_oversized_body(request: HttpRequest) -> None:
+    """Refuse before reading the body, not after spooling it to disk.
+
+    The size cap lived only in the evidence validator, so a multi-hundred-MB
+    upload was fully received and written to temp storage before being told no.
+    """
+    declared = request.META.get("CONTENT_LENGTH")
+    if not declared:
+        return
+    try:
+        length = int(declared)
+    except (TypeError, ValueError):
+        return
+    if length > settings.EVIDENCE_MAX_BYTES + _NON_FILE_BODY_ALLOWANCE:
+        raise DomainError(
+            f"That upload is {length // (1024 * 1024)}MB; the limit is "
+            f"{settings.EVIDENCE_MAX_BYTES // (1024 * 1024)}MB."
+        )
 
 
 def _attach_inline_evidence(request: HttpRequest, task: TaskInstance) -> None:
@@ -346,6 +384,20 @@ def read_notifications(request: HttpRequest, location_id: int) -> HttpResponse:
     location = get_object_or_404(accessible_locations(request.user), pk=location_id)
     mark_notifications_read(request.user, location=location)
     return redirect("shift_dashboard_location", location_id=location.pk)
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def resolve_conflict(request: HttpRequest, conflict_id: int) -> HttpResponse:
+    """Adjudicate a queued offline mutation that could not be applied."""
+    conflict = get_object_or_404(
+        OfflineReplayConflict.objects.select_related("location"), pk=conflict_id
+    )
+    _remember_location(request, conflict)
+    resolve_offline_conflict(conflict, actor=request.user, note=request.POST.get("note", ""))
+    messages.success(request, "Conflict resolved.")
+    return redirect("shift_dashboard_location", location_id=conflict.location_id)
 
 
 def service_worker(request: HttpRequest) -> HttpResponse:

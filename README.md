@@ -37,7 +37,8 @@ Settings are environment-driven (`django-environ`), and **production is the defa
 | `DEBUG` | `False` | Booting with `DEBUG=True` outside development raises `ImproperlyConfigured`. |
 | `DATABASE_URL` | *(SQLite)* | **Use PostgreSQL for anything concurrent** — see below. |
 | `CELERY_BROKER_URL` | `redis://localhost:6379/0` | |
-| `EVIDENCE_MAX_BYTES` | `10485760` | Upload cap for photo evidence. |
+| `EVIDENCE_MAX_BYTES` | `10485760` | Upload cap for photo evidence. Also cap the body at the reverse proxy: the app-level check trusts Content-Length. |
+| `EVIDENCE_MAX_PIXELS` | `50000000` | Decompression-bomb ceiling: a small file can declare a huge canvas. |
 | `EMAIL_HOST` | *(required in production)* | Handoff dispatch sends mail; boot fails without it unless `EMAIL_BACKEND` is set explicitly. Dev prints to the console. |
 | `CSRF_TRUSTED_ORIGINS` | *(derived from `ALLOWED_HOSTS`)* | Needed once TLS terminates at a proxy, or every form POST 403s. |
 
@@ -68,18 +69,25 @@ celery -A config beat -l info
 
 ## Verification
 
-CI (`.github/workflows/ci.yml`) runs all of this on every push:
+CI (`.github/workflows/ci.yml`) runs all of this on every push, **against both SQLite and PostgreSQL**:
 
 ```powershell
 python -m ruff check .
 python manage.py makemigrations --check --dry-run
-python -m pytest                      # 136 tests, coverage gate at 80%
+python -m pytest                      # 174 tests, coverage gate at 80%
+DATABASE_URL=postgres://... python -m pytest   # and again on the real database
 DJANGO_ENV=production SECRET_KEY=... EMAIL_HOST=... python manage.py check --deploy --fail-level WARNING
 DJANGO_ENV=production SECRET_KEY=... EMAIL_HOST=... python manage.py collectstatic --noinput
 ```
 
-`collectstatic` is in CI deliberately: the service worker's precache list is rendered
-through `{% static %}`, and hashed-asset wiring only breaks under production storage.
+Two CI choices are deliberate, and both exist because a green suite lied:
+
+- **The PostgreSQL matrix leg.** SQLite accepted an over-length column value that Postgres
+  rejects with `DataError`, and `FOR UPDATE` over a nullable join is legal on one and not the
+  other. A SQLite-only suite hid two guaranteed production crashes through two review rounds.
+  Never let the matrix drop to one backend.
+- **`collectstatic`.** The service worker's precache list is rendered through `{% static %}`,
+  and hashed-asset wiring only breaks under production storage.
 
 ## Operational notes
 
@@ -107,5 +115,10 @@ through `{% static %}`, and hashed-asset wiring only breaks under production sto
 
 The current build is a complete foundation and working operating-floor slice. Exports
 are generated as CSV synchronously (PDF rendering and object-storage offload are not yet
-implemented), the webhook outbox transport logs rather than posts, and POS/reservation
-imports are recorded verbatim without projection onto domain objects.
+implemented), the webhook outbox transport logs rather than posts (events with no
+connected subscriber land in `NO_SUBSCRIBER`, not `SENT`), and POS/reservation imports
+are recorded verbatim without projection onto domain objects.
+
+Photo evidence is online-only: it needs a live multipart upload, so the client refuses to
+queue a completion carrying a file rather than silently losing the image. Text and numeric
+readings queue normally. See ADR 0002.

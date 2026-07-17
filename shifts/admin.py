@@ -4,31 +4,65 @@ Every model was previously registered with a bare ModelAdmin, so any user with
 is_staff could read and edit every organization's data, and the append-only
 event logs were fully editable and deletable through the UI.
 """
+import logging
+
 from django.contrib import admin
+from django.contrib.auth import get_user_model
 
 from . import models
 from .enums import CapabilityTier
 from .models import AppendOnlyViolation
 
+logger = logging.getLogger(__name__)
+
 
 def _owned_location_ids(request):
-    """Location ids this operator may see, or None for unrestricted."""
+    """Location ids this operator may see, or None for unrestricted.
+
+    Memoised on the request: this is consulted once per relation field per form
+    render, which was re-running the same membership query half a dozen times
+    to build a single page.
+    """
     if request.user.is_superuser:
         return None
-    return set(
-        models.Membership.objects.filter(
-            user=request.user, is_active=True, capability_tier__gte=CapabilityTier.OWNER
-        ).values_list("location_id", flat=True)
-    )
+    cached = getattr(request, "_owned_location_ids", None)
+    if cached is None:
+        cached = set(
+            models.Membership.objects.filter(
+                user=request.user, is_active=True, capability_tier__gte=CapabilityTier.OWNER
+            ).values_list("location_id", flat=True)
+        )
+        request._owned_location_ids = cached
+    return cached
 
 
 def _owned_organization_ids(request):
     allowed = _owned_location_ids(request)
     if allowed is None:
         return None
+    cached = getattr(request, "_owned_organization_ids", None)
+    if cached is None:
+        cached = set(
+            models.Location.objects.filter(id__in=allowed).values_list("organization_id", flat=True)
+        )
+        request._owned_organization_ids = cached
+    return cached
+
+
+def _visible_user_ids(request):
+    """Users an operator may see: those already working somewhere they own.
+
+    The user model is not tenant-scoped, so the generic relation scoping had no
+    field to filter on and silently offered every user in the installation --
+    letting an operator enumerate, and grant membership to, another tenant's
+    staff.
+    """
+    allowed = _owned_location_ids(request)
+    if allowed is None:
+        return None
     return set(
-        models.Location.objects.filter(id__in=allowed).values_list("organization_id", flat=True)
-    )
+        models.Membership.objects.filter(location_id__in=allowed).values_list("user_id", flat=True)
+    ) | {request.user.pk}
 
 
 class TenantRelationScopingMixin:
@@ -49,12 +83,20 @@ class TenantRelationScopingMixin:
             return queryset.filter(id__in=allowed)
         if model is models.Organization:
             return queryset.filter(id__in=_owned_organization_ids(request))
+        if model is get_user_model():
+            return queryset.filter(id__in=_visible_user_ids(request))
         field_names = {f.name for f in model._meta.get_fields()}
         if "location" in field_names:
             return queryset.filter(location_id__in=allowed)
         if "organization" in field_names:
             return queryset.filter(organization_id__in=_owned_organization_ids(request))
-        return queryset
+        # An unrecognised relation must not be offered wholesale: fail closed
+        # rather than leak whatever model this turns out to be.
+        logger.warning(
+            "Unscoped admin relation %s.%s -> %s; refusing to offer choices.",
+            db_field.model.__name__, db_field.name, model.__name__,
+        )
+        return queryset.none()
 
     def formfield_for_foreignkey(self, db_field, request, **kwargs):
         formfield = super().formfield_for_foreignkey(db_field, request, **kwargs)

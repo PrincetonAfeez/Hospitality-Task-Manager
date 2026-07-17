@@ -397,12 +397,26 @@ class OutboxDrainTests(TestCase):
         OutboxEvent.objects.all().delete()
 
     def test_pending_events_are_published(self):
+        from shifts.enums import IntegrationStatus
+        from shifts.models import IntegrationConnection
         from shifts.services import drain_outbox
 
+        IntegrationConnection.objects.create(
+            organization=self.t.org, location=self.t.location, provider="webhook",
+            status=IntegrationStatus.CONNECTED, config={"url": "https://example.com/h"},
+        )
         OutboxEvent.objects.create(organization=self.t.org, event_type="TaskCompleted", payload={})
         result = drain_outbox()
         self.assertEqual(result["sent"], 1)
         self.assertEqual(OutboxEvent.objects.get().state, OutboxState.SENT)
+
+    def test_an_event_with_no_subscriber_is_not_called_sent(self):
+        from shifts.services import drain_outbox
+
+        OutboxEvent.objects.create(organization=self.t.org, event_type="TaskCompleted", payload={})
+        result = drain_outbox()
+        self.assertEqual(result["sent"], 0)
+        self.assertEqual(OutboxEvent.objects.get().state, OutboxState.NO_SUBSCRIBER)
 
     def test_a_failing_publisher_backs_off_and_retries(self):
         from unittest.mock import patch
@@ -483,7 +497,8 @@ class ScheduledJobTests(TestCase):
 
         OutboxEvent.objects.all().delete()
         OutboxEvent.objects.create(organization=self.t.org, event_type="X", payload={})
-        self.assertEqual(job()["sent"], 1)
+        # No integration is configured, so the event is processed but undelivered.
+        self.assertEqual(job(), {"sent": 0, "failed": 0, "reclaimed": 0, "no_subscriber": 1})
 
     def test_sweep_escalations_job(self):
         from shifts.tasks import sweep_escalations as job

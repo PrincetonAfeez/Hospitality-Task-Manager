@@ -75,6 +75,30 @@
     </section>
 
     <aside class="ops-column">
+      {% if can_manage and offline_conflicts %}
+        <section class="panel panel-alert">
+          <h2>Offline work needing a decision</h2>
+          <p class="subtle">
+            These were captured on a tablet but were no longer legal when they synced.
+          </p>
+          <div class="compact-list">
+            {% for conflict in offline_conflicts %}
+              <div class="compact-row compact-row-stack">
+                <div>
+                  <strong>{{ conflict.target_type }} · {{ conflict.actor }}</strong>
+                  <p class="subtle">{{ conflict.detail|truncatechars:120 }}</p>
+                </div>
+                <form method="post" action="{% url 'resolve_conflict' conflict.id %}" class="evidence-form">
+                  {% csrf_token %}
+                  <input class="field" name="note" placeholder="What did you do?">
+                  <button class="small">Resolve</button>
+                </form>
+              </div>
+            {% endfor %}
+          </div>
+        </section>
+      {% endif %}
+
       <section class="panel">
         <h2>86 Board</h2>
         <form method="post" action="{% url 'update_86' shift.id %}" class="stack">

@@ -5,6 +5,39 @@ from django.conf import settings
 from django.db import migrations, models
 
 
+def forward_carry_offline_keys(apps, schema_editor):
+    """Carry applied offline keys into AppliedMutation before the column goes.
+
+    TaskInstance.idempotency_key was the round-2 dedup mechanism. Dropping it
+    without a data step would let a tablet still holding a queued mutation
+    re-apply it after the deploy, because nothing would recognise the key.
+    Rows with a blank key were never replayed and carry no information.
+    """
+    TaskInstance = apps.get_model("shifts", "TaskInstance")
+    AppliedMutation = apps.get_model("shifts", "AppliedMutation")
+
+    carried = []
+    rows = (
+        TaskInstance.objects.exclude(idempotency_key="")
+        .values("pk", "idempotency_key", "location_id", "organization_id")
+        .iterator(chunk_size=500)
+    )
+    for row in rows:
+        carried.append(
+            AppliedMutation(
+                organization_id=row["organization_id"],
+                location_id=row["location_id"],
+                task_id=row["pk"],
+                idempotency_key=row["idempotency_key"],
+                action="unknown",
+                result_state="migrated",
+            )
+        )
+    # ignore_conflicts: the (location, key) constraint is the authority, and a
+    # key already present is by definition already applied.
+    AppliedMutation.objects.bulk_create(carried, batch_size=500, ignore_conflicts=True)
+
+
 class Migration(migrations.Migration):
 
     dependencies = [
@@ -34,10 +67,6 @@ class Migration(migrations.Migration):
             options={
                 "ordering": ["-created_at"],
             },
-        ),
-        migrations.RemoveField(
-            model_name="taskinstance",
-            name="idempotency_key",
         ),
         migrations.AddField(
             model_name="templateitem",
@@ -124,5 +153,17 @@ class Migration(migrations.Migration):
                 condition=models.Q(("idempotency_key", ""), _negated=True),
                 name="applied_mutation_key_not_blank",
             ),
+        ),
+    ]
+
+    operations += [
+        migrations.RunPython(
+            forward_carry_offline_keys,
+            migrations.RunPython.noop,
+            elidable=False,
+        ),
+        migrations.RemoveField(
+            model_name="taskinstance",
+            name="idempotency_key",
         ),
     ]

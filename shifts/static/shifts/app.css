@@ -250,3 +250,16 @@ textarea.field { resize: vertical; }
   background: #4a3520;
   color: #f0d5b8;
 }
+
+/* Offline conflicts need a manager's eye, so they read as an alert. */
+.panel-alert {
+  border-left: 3px solid #d98a4b;
+}
+
+.compact-row-stack {
+  display: block;
+}
+
+.compact-row-stack form {
+  margin-top: 0.5rem;
+}

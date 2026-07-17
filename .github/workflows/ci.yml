@@ -5,47 +5,104 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  # A 50+ char key: anything shorter trips security.W009 under --fail-level WARNING.
+  SECRET_KEY: ci-only-not-a-real-secret-plenty-long-and-varied-9f3Kq7xR2wZ1
+  ALLOWED_HOSTS: shiftos.example.com
+  EMAIL_HOST: smtp.example.com
+
 jobs:
-  test:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache: pip
-
-      - name: Install dependencies
-        run: pip install -r requirements-dev.txt
-
+      - run: pip install -r requirements-dev.txt
       - name: Lint
         run: python -m ruff check .
-
       - name: Check for missing migrations
         run: python manage.py makemigrations --check --dry-run
         env:
           DJANGO_ENV: development
 
-      - name: Tests
-        run: python -m pytest
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # SQLite is what a developer runs locally...
+          - python-version: "3.14"
+            database-url: ""
+            label: sqlite
+          # ...PostgreSQL is what production runs, and the two genuinely differ:
+          # row locking is a silent no-op on SQLite, partial indexes and column
+          # length limits behave differently, and an over-length value SQLite
+          # accepts raises DataError on Postgres. A green SQLite-only suite hid
+          # a guaranteed production crash in handoff dispatch.
+          - python-version: "3.14"
+            database-url: postgres://postgres:postgres@localhost:5432/shiftos
+            label: postgres
 
-      # The whole point of the settings work: production posture must hold on
-      # every commit, not just when someone remembers to check it.
+    name: test (${{ matrix.label }})
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: shiftos
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+
+      - name: Tests (${{ matrix.label }})
+        run: python -m pytest
+        env:
+          DATABASE_URL: ${{ matrix.database-url }}
+
+      # Migrations must apply cleanly from zero on the real database, not just
+      # produce a working end state on SQLite.
+      - name: Migrate from zero (${{ matrix.label }})
+        run: python manage.py migrate
+        env:
+          DJANGO_ENV: development
+          DATABASE_URL: ${{ matrix.database-url }}
+
+  deploy-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+
+      # Production posture must hold on every commit, not just when someone
+      # remembers to check it.
       - name: Deploy checks (production settings)
         run: python manage.py check --deploy --fail-level WARNING
         env:
           DJANGO_ENV: production
           DEBUG: "False"
-          SECRET_KEY: ci-only-not-a-real-secret-plenty-long-and-varied-9f3Kq7xR2wZ1
-          ALLOWED_HOSTS: shiftos.example.com
-          EMAIL_HOST: smtp.example.com
 
       - name: Collectstatic (catches manifest/static wiring)
         run: python manage.py collectstatic --noinput
         env:
           DJANGO_ENV: production
           DEBUG: "False"
-          SECRET_KEY: ci-only-not-a-real-secret-plenty-long-and-varied-9f3Kq7xR2wZ1
-          ALLOWED_HOSTS: shiftos.example.com
-          EMAIL_HOST: smtp.example.com
