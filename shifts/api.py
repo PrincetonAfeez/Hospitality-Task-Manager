@@ -50,8 +50,6 @@ def shift_os_exception_handler(exc, context):
 class HasScope(IsAuthenticated):
     """Enforce ApiToken scopes. Session auth is unscoped by design."""
 
-    required_scopes: dict[str, str] = {}
-
     def has_permission(self, request, view):
         if not super().has_permission(request, view):
             return False
@@ -314,16 +312,17 @@ class OfflineReplaySerializer(serializers.Serializer):
 class OfflineReplayView(APIView):
     """Apply work captured while a tablet was offline.
 
-    ADR 0002 described offline evidence provenance, but nothing on either side
-    implemented it: there was no endpoint to submit queued work, so
-    preserve_offline_conflict() and OfflineReplayConflict were dead code.
-
     Each mutation is applied independently and idempotently. A mutation that is
     no longer legal (someone else already closed the shift) is not silently
     dropped -- it is persisted as an OfflineReplayConflict for a manager.
+
+    This endpoint performs the same writes as the task endpoints, so it MUST
+    enforce the same scopes: it previously used bare IsAuthenticated, which let
+    a tasks:read token start/complete/skip tasks that /tasks/N/start/ refused.
     """
 
-    permission_classes = [IsAuthenticated]
+    permission_classes = [HasScope]
+    required_scope_map = {"read": ApiScope.WRITE_TASKS, "write": ApiScope.WRITE_TASKS}
 
     def post(self, request):
         payload = OfflineReplaySerializer(data=request.data)
@@ -334,6 +333,11 @@ class OfflineReplayView(APIView):
             location = get_object_or_404(
                 accessible_locations(request.user), pk=mutation["location_id"]
             )
+            # captured_at rides at the top level of the mutation but is consumed
+            # as evidence provenance, so hand it down with the rest of the body.
+            body = dict(mutation.get("payload") or {})
+            if mutation.get("captured_at"):
+                body["captured_at"] = mutation["captured_at"]
             try:
                 outcome = replay_offline_mutation(
                     actor=request.user,
@@ -341,7 +345,7 @@ class OfflineReplayView(APIView):
                     idempotency_key=mutation["idempotency_key"],
                     action=mutation["action"],
                     task_id=mutation["task_id"],
-                    payload=mutation.get("payload") or {},
+                    payload=body,
                 )
             except DomainError as exc:
                 outcome = {"status": "rejected", "detail": str(exc)}

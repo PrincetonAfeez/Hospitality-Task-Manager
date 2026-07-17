@@ -2,8 +2,22 @@
   "name": "Shift OS",
   "short_name": "Shift OS",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#11161a",
   "theme_color": "#172026",
-  "icons": []
+  "icons": [
+    {
+      "src": "/static/shifts/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/static/shifts/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
 }

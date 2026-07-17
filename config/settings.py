@@ -20,10 +20,13 @@ RUNNING_TESTS = bool(os.environ.get("PYTEST_VERSION") or os.environ.get("PYTEST_
 env = environ.Env(
     DEBUG=(bool, False),
     ALLOWED_HOSTS=(list, []),
+    CSRF_TRUSTED_ORIGINS=(list, []),
     SECURE_SSL_REDIRECT=(bool, True),
     SECURE_HSTS_SECONDS=(int, 60 * 60 * 24 * 365),
     CELERY_TASK_ALWAYS_EAGER=(bool, False),
     EVIDENCE_MAX_BYTES=(int, 10 * 1024 * 1024),
+    EMAIL_PORT=(int, 587),
+    EMAIL_USE_TLS=(bool, True),
 )
 environ.Env.read_env(BASE_DIR / ".env")
 
@@ -45,6 +48,12 @@ else:
     SECRET_KEY = env("SECRET_KEY")
 
 ALLOWED_HOSTS = env("ALLOWED_HOSTS") or (["127.0.0.1", "localhost"] if IS_DEV else [])
+
+# Required for cross-origin POSTs once TLS terminates at a proxy: Django 4+
+# checks Origin against this list, so every form 403s without it.
+CSRF_TRUSTED_ORIGINS = env("CSRF_TRUSTED_ORIGINS", default=[]) or [
+    f"https://{host}" for host in ALLOWED_HOSTS if host not in ("127.0.0.1", "localhost", "*")
+]
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -177,6 +186,29 @@ REST_FRAMEWORK = {
     ],
     "DEFAULT_THROTTLE_RATES": {"user": "1000/hour", "anon": "20/hour"},
 }
+
+# --- Email -----------------------------------------------------------------
+# The handoff dispatch pipeline sends mail. Without these it silently fell back
+# to SMTP on localhost, so every dispatch burned its retries and landed FAILED.
+if IS_DEV:
+    EMAIL_BACKEND = env(
+        "EMAIL_BACKEND", default="django.core.mail.backends.console.EmailBackend"
+    )
+else:
+    EMAIL_BACKEND = env("EMAIL_BACKEND", default="django.core.mail.backends.smtp.EmailBackend")
+EMAIL_HOST = env("EMAIL_HOST", default="")
+EMAIL_PORT = env("EMAIL_PORT")
+EMAIL_HOST_USER = env("EMAIL_HOST_USER", default="")
+EMAIL_HOST_PASSWORD = env("EMAIL_HOST_PASSWORD", default="")
+EMAIL_USE_TLS = env("EMAIL_USE_TLS")
+DEFAULT_FROM_EMAIL = env("DEFAULT_FROM_EMAIL", default="shift-os@localhost")
+EMAIL_TIMEOUT = 10
+
+if not IS_DEV and EMAIL_BACKEND.endswith("smtp.EmailBackend") and not EMAIL_HOST:
+    raise ImproperlyConfigured(
+        "EMAIL_HOST is required in production: handoff dispatch sends mail. "
+        "Set EMAIL_HOST, or set EMAIL_BACKEND explicitly to opt out."
+    )
 
 CELERY_BROKER_URL = env("CELERY_BROKER_URL", default="redis://localhost:6379/0")
 CELERY_RESULT_BACKEND = env("CELERY_RESULT_BACKEND", default=CELERY_BROKER_URL)

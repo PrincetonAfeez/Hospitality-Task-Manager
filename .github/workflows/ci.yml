@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: python -m ruff check .
+
+      - name: Check for missing migrations
+        run: python manage.py makemigrations --check --dry-run
+        env:
+          DJANGO_ENV: development
+
+      - name: Tests
+        run: python -m pytest
+
+      # The whole point of the settings work: production posture must hold on
+      # every commit, not just when someone remembers to check it.
+      - name: Deploy checks (production settings)
+        run: python manage.py check --deploy --fail-level WARNING
+        env:
+          DJANGO_ENV: production
+          DEBUG: "False"
+          SECRET_KEY: ci-only-not-a-real-secret-plenty-long-and-varied-9f3Kq7xR2wZ1
+          ALLOWED_HOSTS: shiftos.example.com
+          EMAIL_HOST: smtp.example.com
+
+      - name: Collectstatic (catches manifest/static wiring)
+        run: python manage.py collectstatic --noinput
+        env:
+          DJANGO_ENV: production
+          DEBUG: "False"
+          SECRET_KEY: ci-only-not-a-real-secret-plenty-long-and-varied-9f3Kq7xR2wZ1
+          ALLOWED_HOSTS: shiftos.example.com
+          EMAIL_HOST: smtp.example.com

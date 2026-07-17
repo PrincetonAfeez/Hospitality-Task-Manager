@@ -27,7 +27,14 @@
       {% if task.state == "pending" or task.state == "in_progress" or task.state == "overdue" or task.state == "reopened" or task.state == "completion_pending_evidence" or task.state == "evidence_rejected" %}
         <details class="evidence-details">
           <summary class="button primary">Done</summary>
-          <form method="post" enctype="multipart/form-data" action="{% url 'task_action' task.id 'complete' %}" class="evidence-form">
+          {% comment %}
+            Completing is the primary floor action, so it must survive an outage.
+            Photo evidence is the one exception: it needs a live multipart
+            upload, so app.js refuses to queue a completion carrying a file and
+            says so rather than silently dropping it.
+          {% endcomment %}
+          <form method="post" enctype="multipart/form-data" action="{% url 'task_action' task.id 'complete' %}" class="evidence-form"
+                data-offline-action="complete" data-task-id="{{ task.id }}" data-location-id="{{ location.id }}">
             {% csrf_token %}
             {% if task.evidence_kinds %}
               <p class="subtle">Required evidence: {{ task.evidence_kinds|join:", " }}</p>

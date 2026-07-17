@@ -7,6 +7,7 @@ and write audit/domain events; callers wrap them in transactions.
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 from datetime import date, datetime, time, timedelta
 from typing import Any
@@ -52,6 +53,25 @@ class DomainError(Exception):
     """Raised when a guarded domain transition is not legal."""
 
 
+def require_reason(reason: str) -> str:
+    """Normalise an operator-supplied reason, refusing an empty one.
+
+    Module-level rather than a static method on Shift, which TaskInstance was
+    reaching across to call purely because Shift happened to be defined first.
+    """
+    reason = (reason or "").strip()
+    if not reason:
+        raise DomainError("A reason is required for this action.")
+    return reason
+
+
+def as_time(value) -> time:
+    """Coerce a TimeField value that may still be an unsaved string."""
+    if isinstance(value, str):
+        return time.fromisoformat(value)
+    return value
+
+
 class TimeStamped(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -85,28 +105,46 @@ class TenantScoped(TimeStamped):
     class Meta:
         abstract = True
 
+    def _tenant_mismatch(self, location_org_id: int) -> None:
+        raise ValidationError(
+            {
+                "organization": (
+                    f"{self.__class__.__name__}.organization "
+                    f"({self.organization_id}) does not match "
+                    f"location.organization ({location_org_id})."
+                )
+            }
+        )
+
     def _reconcile_tenant(self) -> bool:
-        """Return True if organization was derived from the location."""
+        """Return True if organization was derived from the location.
+
+        Cost matters: this runs on every write. Inserts are always verified --
+        that is where a mismatch is introduced -- but an update only pays for a
+        check when `location` is already loaded, so a plain field update does
+        not fetch the location just to re-prove an invariant it cannot break.
+        """
         try:
             self._meta.get_field("location")
         except FieldDoesNotExist:
             return False
         if self.location_id is None:
             return False
-        location_org_id = self.location.organization_id
+
         if self.organization_id is None:
-            self.organization_id = location_org_id
+            self.organization_id = self.location.organization_id
             return True
-        if self.organization_id != location_org_id:
-            raise ValidationError(
-                {
-                    "organization": (
-                        f"{self.__class__.__name__}.organization "
-                        f"({self.organization_id}) does not match "
-                        f"location.organization ({location_org_id})."
-                    )
-                }
-            )
+
+        cached = self._state.fields_cache.get("location")
+        if cached is not None:
+            if cached.organization_id != self.organization_id:
+                self._tenant_mismatch(cached.organization_id)
+            return False
+
+        if self._state.adding:
+            location_org_id = self.location.organization_id
+            if location_org_id != self.organization_id:
+                self._tenant_mismatch(location_org_id)
         return False
 
     def clean(self) -> None:
@@ -204,7 +242,7 @@ class ShiftTemplate(TenantScoped):
 
     def clean(self) -> None:
         super().clean()
-        if self.ends_at_local <= self.starts_at_local and not self.ends_next_day:
+        if as_time(self.ends_at_local) <= as_time(self.starts_at_local) and not self.ends_next_day:
             raise ValidationError(
                 {
                     "ends_next_day": (
@@ -221,9 +259,9 @@ class ShiftTemplate(TenantScoped):
         calendar day rather than producing a negative duration.
         """
         tz = ZoneInfo(self.location.timezone)
-        start = datetime.combine(business_date, self.starts_at_local, tz)
+        start = datetime.combine(business_date, as_time(self.starts_at_local), tz)
         end_date = business_date + timedelta(days=1) if self.ends_next_day else business_date
-        end = datetime.combine(end_date, self.ends_at_local, tz)
+        end = datetime.combine(end_date, as_time(self.ends_at_local), tz)
         return start.astimezone(ZoneInfo("UTC")), end.astimezone(ZoneInfo("UTC"))
 
 
@@ -259,6 +297,18 @@ class TemplateItem(TenantScoped):
     checklist = models.ForeignKey(ChecklistTemplate, on_delete=models.CASCADE, related_name="items")
     title = models.CharField(max_length=220)
     description = models.TextField(blank=True)
+    external_key = models.CharField(
+        max_length=120,
+        blank=True,
+        help_text="Stable id from the source library. Keying imports on title "
+        "instead meant renaming an item locally re-created it on next import.",
+    )
+    imported_content_hash = models.CharField(
+        max_length=64,
+        blank=True,
+        help_text="Hash of the library's version of this item at import time. If "
+        "the live content no longer matches, the location has edited it.",
+    )
     stations = models.ManyToManyField(Station, blank=True, related_name="template_items")
     due_offset_minutes = models.IntegerField(null=True, blank=True)
     evidence_kinds = models.JSONField(default=list, blank=True)
@@ -268,11 +318,49 @@ class TemplateItem(TenantScoped):
     sort_order = models.PositiveIntegerField(default=0)
     is_active = models.BooleanField(default=True)
 
+    #: The fields a library import owns. Anything outside this set is local
+    #: configuration and is never compared or overwritten.
+    LIBRARY_OWNED_FIELDS = (
+        "title",
+        "description",
+        "due_offset_minutes",
+        "evidence_kinds",
+        "requires_verification",
+        "blocks_phase_exit",
+        "priority",
+        "sort_order",
+    )
+
     class Meta:
         ordering = ["sort_order", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["checklist", "external_key"],
+                condition=~models.Q(external_key=""),
+                name="uniq_template_item_external_key",
+            )
+        ]
 
     def __str__(self) -> str:
         return self.title
+
+    @classmethod
+    def content_hash(cls, values: dict[str, Any]) -> str:
+        """Stable hash over the library-owned fields, for divergence detection."""
+        canonical = json.dumps(
+            {field: values.get(field) for field in cls.LIBRARY_OWNED_FIELDS},
+            sort_keys=True,
+            default=str,
+        )
+        return hashlib.sha256(canonical.encode()).hexdigest()
+
+    def current_content_hash(self) -> str:
+        return self.content_hash({field: getattr(self, field) for field in self.LIBRARY_OWNED_FIELDS})
+
+    def has_local_edits(self) -> bool:
+        if not self.imported_content_hash:
+            return False
+        return self.current_content_hash() != self.imported_content_hash
 
 
 class RecurringRule(TenantScoped):
@@ -369,13 +457,6 @@ class Shift(TenantScoped):
         if self.state not in states:
             raise DomainError(f"Shift must be in {states}; got {self.state}.")
 
-    @staticmethod
-    def _require_reason(reason: str) -> str:
-        reason = (reason or "").strip()
-        if not reason:
-            raise DomainError("A reason is required for this action.")
-        return reason
-
     def _unsatisfied_blocking_tasks(self, phase: str):
         """Blocking tasks that do not yet clear the phase gate.
 
@@ -416,7 +497,7 @@ class Shift(TenantScoped):
 
     def force_open(self, reason: str, actor=None) -> None:
         self._require_state(ShiftState.OPENING)
-        reason = self._require_reason(reason)
+        reason = require_reason(reason)
         outstanding = list(
             self._unsatisfied_blocking_tasks(TaskPhase.OPENING).values_list("title", flat=True)
         )
@@ -468,7 +549,7 @@ class Shift(TenantScoped):
 
     def force_close(self, reason: str, actor=None) -> None:
         self._require_state(ShiftState.CLOSING)
-        reason = self._require_reason(reason)
+        reason = require_reason(reason)
         outstanding = list(
             self._unsatisfied_blocking_tasks(TaskPhase.CLOSING).values_list("title", flat=True)
         )
@@ -513,7 +594,7 @@ class Shift(TenantScoped):
 
     def cancel(self, reason: str, actor=None) -> None:
         self._require_state(ShiftState.SCHEDULED, ShiftState.OPENING)
-        reason = self._require_reason(reason)
+        reason = require_reason(reason)
         self.state = ShiftState.CANCELLED
         AuditEvent.record(self, AuditVerb.SHIFT_CANCELLED, actor=actor, meta={"reason": reason})
         DomainEvent.record(self, "ShiftCancelled", actor=actor, payload={"reason": reason})
@@ -590,7 +671,6 @@ class TaskInstance(TenantScoped):
     verified_at = models.DateTimeField(null=True, blank=True)
     was_late = models.BooleanField(default=False)
     late_seconds = models.PositiveIntegerField(default=0)
-    idempotency_key = models.CharField(max_length=120, blank=True)
 
     class Meta:
         ordering = ["phase", "sort_order", "id"]
@@ -683,7 +763,7 @@ class TaskInstance(TenantScoped):
     def reject_evidence(self, reason: str, actor=None) -> None:
         """Send a contingent completion back to the floor with a reason."""
         self._require_state(TaskState.COMPLETION_PENDING_EVIDENCE, TaskState.COMPLETED)
-        reason = Shift._require_reason(reason)
+        reason = require_reason(reason)
         self.state = TaskState.EVIDENCE_REJECTED
         self.completed_at = None
         self.completed_by = None
@@ -707,7 +787,7 @@ class TaskInstance(TenantScoped):
             TaskState.COMPLETION_PENDING_EVIDENCE,
             TaskState.EVIDENCE_REJECTED,
         )
-        reason = Shift._require_reason(reason)
+        reason = require_reason(reason)
         self.state = TaskState.SKIPPED
         AuditEvent.record(self, AuditVerb.TASK_SKIPPED, actor=actor, meta={"reason": reason})
         DomainEvent.record(self, "TaskSkipped", actor=actor, payload={"reason": reason})
@@ -720,7 +800,7 @@ class TaskInstance(TenantScoped):
             TaskState.COMPLETION_PENDING_EVIDENCE,
             TaskState.EVIDENCE_REJECTED,
         )
-        reason = Shift._require_reason(reason)
+        reason = require_reason(reason)
         self.state = TaskState.REOPENED
         self.completed_at = None
         self.completed_by = None
@@ -766,7 +846,14 @@ class EvidenceArtifact(TenantScoped):
             models.CheckConstraint(
                 condition=models.Q(task__isnull=False) | models.Q(log_entry__isnull=False),
                 name="evidence_requires_a_parent",
-            )
+            ),
+            # attach_evidence checks for a prior key then inserts; two concurrent
+            # uploads both pass that check. Only the constraint actually dedupes.
+            models.UniqueConstraint(
+                fields=["location", "client_idempotency_key"],
+                condition=~models.Q(client_idempotency_key=""),
+                name="uniq_evidence_client_key",
+            ),
         ]
 
     def clean(self) -> None:
@@ -1098,10 +1185,6 @@ class Notification(TenantScoped):
     def is_read(self) -> bool:
         return self.read_at is not None
 
-    def mark_read(self, actor=None) -> None:
-        if self.read_at is None:
-            self.read_at = timezone.now()
-
 
 class NotificationPolicy(TenantScoped):
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="notification_policies")
@@ -1257,8 +1340,19 @@ class ApiToken(TenantScoped):
         self.revoked_at = timezone.now()
         AuditEvent.record(self, AuditVerb.TOKEN_REVOKED, actor=actor)
 
+    #: last_used_at is for forensics, not accounting. Stamping it on every call
+    #: put a row UPDATE on the hot path of every authenticated API request.
+    USE_STAMP_INTERVAL = timedelta(minutes=5)
+
     def mark_used(self, ip: str | None = None) -> None:
-        self.last_used_at = timezone.now()
+        now = timezone.now()
+        if (
+            self.last_used_at is not None
+            and self.last_used_ip == ip
+            and now - self.last_used_at < self.USE_STAMP_INTERVAL
+        ):
+            return
+        self.last_used_at = now
         self.last_used_ip = ip
         self.save(update_fields=["last_used_at", "last_used_ip", "updated_at"])
 
@@ -1435,6 +1529,46 @@ class DataRetentionPolicy(TenantScoped):
         return f"Retention for {self.location or self.organization}"
 
 
+class AppliedMutation(TenantScoped):
+    """One offline mutation, applied exactly once.
+
+    Replaces a single ``idempotency_key`` column on TaskInstance, which could
+    only remember the most recent replay: queueing start(K1) then complete(K2)
+    left the task holding K2, so a re-delivered K1 was no longer recognised as a
+    duplicate and surfaced as a phantom conflict. A blank key also matched every
+    task that had never been replayed, silently discarding real work.
+
+    The unique constraint -- not a read-then-write check -- is what makes replay
+    idempotent under concurrent delivery from the same tablet.
+    """
+
+    location = models.ForeignKey(
+        Location, on_delete=models.CASCADE, related_name="applied_mutations"
+    )
+    task = models.ForeignKey(
+        TaskInstance, on_delete=models.CASCADE, null=True, blank=True, related_name="applied_mutations"
+    )
+    idempotency_key = models.CharField(max_length=120)
+    action = models.CharField(max_length=40)
+    result_state = models.CharField(max_length=40, blank=True)
+    actor = models.ForeignKey(USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["location", "idempotency_key"], name="uniq_applied_mutation_key"
+            ),
+            models.CheckConstraint(
+                condition=~models.Q(idempotency_key=""),
+                name="applied_mutation_key_not_blank",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.action} ({self.idempotency_key})"
+
+
 class OfflineReplayConflict(TenantScoped):
     """A queued offline mutation that could not be applied on replay."""
 
@@ -1598,6 +1732,10 @@ class OutboxEvent(TimeStamped):
     class Meta:
         ordering = ["next_attempt_at"]
         indexes = [models.Index(fields=["state", "next_attempt_at"])]
+
+    #: A worker that dies mid-publish leaves its row in PROCESSING. Without a
+    #: lease, drain_outbox never looks at it again and the event is lost.
+    LEASE = timedelta(minutes=5)
 
     def backoff_seconds(self) -> int:
         return min(2 ** self.attempts, 3600)

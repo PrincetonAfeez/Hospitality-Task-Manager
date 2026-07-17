@@ -14,9 +14,10 @@ from typing import Iterable
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.db.models import Prefetch, Q
 from django.utils import timezone
+from django.utils.text import slugify
 
 from .business_time import business_date_for
 from .enums import (
@@ -39,11 +40,13 @@ from .enums import (
     ResolutionState,
     RunState,
     SHIFT_TRANSITIONS,
+    ShiftState,
     TaskState,
 )
 from .evidence import validate_evidence
 from .models import (
     ApiToken,
+    AppliedMutation,
     AuditEvent,
     ChecklistTemplate,
     DomainError,
@@ -578,6 +581,10 @@ def record_timing_check(
 def freeze_handoff_packet(shift: Shift, actor=None) -> HandoffPacket:
     with transaction.atomic():
         shift = locked(Shift.objects.filter(pk=shift.pk)).select_related("location").get()
+        if shift.state == ShiftState.HANDED_OFF:
+            # update_or_create had no state guard, so a "frozen" packet could be
+            # rewritten after the shift was already handed off and signed for.
+            raise DomainError("This shift is handed off; its packet is final.")
         packet, _ = HandoffPacket.objects.update_or_create(
             location=shift.location,
             shift=shift,
@@ -770,6 +777,18 @@ def _escalation_targets(rule: EscalationRule, cutoff):
     return TaskInstance.objects.none()
 
 
+def reclaim_stalled_outbox_events(now=None) -> int:
+    """Return events abandoned by a dead worker to PENDING.
+
+    drain_outbox marks a row PROCESSING and stamps locked_at, but nothing ever
+    read locked_at back, so a single worker crash stranded the event forever.
+    """
+    now = now or timezone.now()
+    return OutboxEvent.objects.filter(
+        state=OutboxState.PROCESSING, locked_at__lt=now - OutboxEvent.LEASE
+    ).update(state=OutboxState.PENDING, locked_at=None, next_attempt_at=now)
+
+
 def drain_outbox(limit: int = 100, now=None) -> dict[str, int]:
     """Publish pending outbox events.
 
@@ -777,6 +796,7 @@ def drain_outbox(limit: int = 100, now=None) -> dict[str, int]:
     it, so the outbox grew without bound and no event ever left the system.
     """
     now = now or timezone.now()
+    reclaimed = reclaim_stalled_outbox_events(now)
     sent = failed = 0
     ids = list(
         OutboxEvent.objects.filter(
@@ -814,7 +834,7 @@ def drain_outbox(limit: int = 100, now=None) -> dict[str, int]:
             event.last_error = ""
             event.save(update_fields=["state", "locked_at", "last_error", "updated_at"])
             sent += 1
-    return {"sent": sent, "failed": failed}
+    return {"sent": sent, "failed": failed, "reclaimed": reclaimed}
 
 
 def publish_outbox_event(event: OutboxEvent) -> None:
@@ -856,42 +876,93 @@ def preserve_offline_conflict(
     )
 
 
+OFFLINE_ACTIONS = {"start", "complete", "skip"}
+
+
+def _apply_offline_action(action: str, task: TaskInstance, actor, payload: dict) -> TaskInstance:
+    if action == "start":
+        return start_task(task, actor=actor)
+    if action == "skip":
+        return skip_task(task, payload.get("reason", ""), actor=actor)
+    if action == "complete":
+        evidence = payload.get("evidence")
+        if evidence:
+            # Offline evidence arrives as values, never as a file: photo capture
+            # requires a live multipart upload and is refused client-side.
+            attach_evidence(
+                location=task.location,
+                actor=actor,
+                task=task,
+                kind=evidence["kind"],
+                text_value=evidence.get("text_value", ""),
+                numeric_value=evidence.get("numeric_value"),
+                captured_at=payload.get("captured_at"),
+                captured_offline=True,
+                client_idempotency_key=payload.get("evidence_key", ""),
+            )
+        return complete_task(task, actor=actor)
+    raise DomainError(f"Unsupported offline action: {action!r}.")
+
+
 def replay_offline_mutation(*, actor, location, idempotency_key: str, action: str, task_id: int, payload: dict):
     """Apply one queued offline mutation, preserving anything that cannot land.
 
-    ADR 0002 promised offline provenance but no replay path existed; the client
-    had no way to submit queued work and conflicts were never recorded.
+    Idempotency is enforced by a unique constraint on AppliedMutation, claimed
+    in the same transaction as the write. A read-then-write check would let two
+    concurrent deliveries of the same key both pass.
     """
+    key = (idempotency_key or "").strip()
+    if not key:
+        # A blank key used to match every task whose (defaulted) key was also
+        # blank, so the caller was told "duplicate" and dropped real work.
+        raise DomainError("An idempotency key is required for offline replay.")
+    if action not in OFFLINE_ACTIONS:
+        raise DomainError(f"Unsupported offline action: {action!r}.")
+
+    claimed = AppliedMutation.objects.filter(location=location, idempotency_key=key).first()
+    if claimed is not None:
+        return {"status": "duplicate", "task_id": claimed.task_id, "state": claimed.result_state}
+
     task = TaskInstance.objects.filter(pk=task_id, location=location).first()
     if task is None:
         raise DomainError("Unknown task for replay.")
 
-    if TaskInstance.objects.filter(pk=task_id, idempotency_key=idempotency_key).exists():
-        return {"status": "duplicate", "task_id": task_id}
-
     try:
-        if action == "complete":
-            result = complete_task(task, actor=actor)
-        elif action == "start":
-            result = start_task(task, actor=actor)
-        elif action == "skip":
-            result = skip_task(task, payload.get("reason", ""), actor=actor)
-        else:
-            raise DomainError(f"Unsupported offline action: {action!r}.")
+        with transaction.atomic():
+            record = AppliedMutation.objects.create(
+                location=location,
+                task=task,
+                idempotency_key=key,
+                action=action,
+                actor=actor,
+            )
+            result = _apply_offline_action(action, task, actor, payload)
+            record.result_state = result.state
+            record.save(update_fields=["result_state", "updated_at"])
+    except IntegrityError:
+        # Another delivery of the same key won the race.
+        return {"status": "duplicate", "task_id": task_id}
     except DomainError as exc:
-        conflict = preserve_offline_conflict(
-            location=location,
-            actor=actor,
-            target=task,
-            idempotency_key=idempotency_key,
-            payload=payload,
-            evidence_ids=list(task.evidence.values_list("id", flat=True)),
-            kind=ConflictKind.STALE_AND_ILLEGAL,
-            detail=str(exc),
-        )
+        # The claim rolled back with the failed write, so re-record it alongside
+        # the conflict: the work is now a manager's decision, not a retry.
+        with transaction.atomic():
+            conflict = preserve_offline_conflict(
+                location=location,
+                actor=actor,
+                target=task,
+                idempotency_key=key,
+                payload=payload,
+                evidence_ids=list(task.evidence.values_list("id", flat=True)),
+                kind=ConflictKind.STALE_AND_ILLEGAL,
+                detail=str(exc),
+            )
+            AppliedMutation.objects.get_or_create(
+                location=location,
+                idempotency_key=key,
+                defaults={"task": task, "action": action, "actor": actor, "result_state": "conflict"},
+            )
         return {"status": "conflict", "conflict_id": conflict.pk, "detail": str(exc)}
 
-    TaskInstance.objects.filter(pk=result.pk).update(idempotency_key=idempotency_key)
     return {"status": "applied", "task_id": result.pk, "state": result.state}
 
 
@@ -1140,17 +1211,11 @@ def import_library_template(*, location, actor, source_version: LibraryTemplateV
     require_tier(actor, location, CapabilityTier.MANAGER)
     from .models import TemplateItem
 
+    marker = f"{source_version.library_id}:{source_version.version}"
     with transaction.atomic():
-        created = []
-        diverged = False
+        created: list[int] = []
+        diverged_items: list[str] = []
         for checklist_payload in source_version.payload.get("checklists", []):
-            marker = f"{source_version.library_id}:{source_version.version}"
-            existing = ChecklistTemplate.objects.filter(
-                location=location, name=checklist_payload["name"]
-            ).first()
-            if existing and existing.imported_from_library_version and not existing.imported_from_library_version.startswith(f"{source_version.library_id}:"):
-                diverged = True
-                continue
             checklist, was_created = ChecklistTemplate.objects.update_or_create(
                 location=location,
                 name=checklist_payload["name"],
@@ -1161,23 +1226,51 @@ def import_library_template(*, location, actor, source_version: LibraryTemplateV
                     "imported_from_library_version": marker,
                 },
             )
-            for item_payload in checklist_payload.get("items", []):
-                TemplateItem.objects.update_or_create(
-                    checklist=checklist,
-                    title=item_payload["title"],
-                    defaults={
-                        "organization": location.organization,
-                        "description": item_payload.get("description", ""),
-                        "due_offset_minutes": item_payload.get("due_offset_minutes"),
-                        "evidence_kinds": item_payload.get("evidence_kinds", []),
-                        "requires_verification": item_payload.get("requires_verification", False),
-                        "blocks_phase_exit": item_payload.get("blocks_phase_exit", False),
-                        "priority": item_payload.get("priority", Priority.MEDIUM),
-                        "sort_order": item_payload.get("sort_order", 0),
-                    },
-                )
             if was_created:
                 created.append(checklist.pk)
+
+            for item_payload in checklist_payload.get("items", []):
+                # Key on a stable external id, not the title: keying on title
+                # meant a locally renamed item was not recognised on re-import,
+                # so the library's copy was silently added back alongside it.
+                external_key = str(
+                    item_payload.get("key") or slugify(item_payload["title"])
+                )[:120]
+                values = {
+                    "title": item_payload["title"],
+                    "description": item_payload.get("description", ""),
+                    "due_offset_minutes": item_payload.get("due_offset_minutes"),
+                    "evidence_kinds": item_payload.get("evidence_kinds", []),
+                    "requires_verification": item_payload.get("requires_verification", False),
+                    "blocks_phase_exit": item_payload.get("blocks_phase_exit", False),
+                    "priority": item_payload.get("priority", Priority.MEDIUM),
+                    "sort_order": item_payload.get("sort_order", 0),
+                }
+                incoming_hash = TemplateItem.content_hash(values)
+                existing = TemplateItem.objects.filter(
+                    checklist=checklist, external_key=external_key
+                ).first()
+
+                if existing is None:
+                    TemplateItem.objects.create(
+                        organization=location.organization,
+                        checklist=checklist,
+                        external_key=external_key,
+                        imported_content_hash=incoming_hash,
+                        **values,
+                    )
+                    continue
+
+                if existing.has_local_edits():
+                    # The location owns its copy now. Overwriting it here is what
+                    # `diverged` was supposed to prevent and never did.
+                    diverged_items.append(existing.title)
+                    continue
+
+                for field, value in values.items():
+                    setattr(existing, field, value)
+                existing.imported_content_hash = incoming_hash
+                existing.save()
 
         record = TemplateImport.objects.create(
             organization=location.organization,
@@ -1185,10 +1278,13 @@ def import_library_template(*, location, actor, source_version: LibraryTemplateV
             source_version=source_version,
             actor=actor,
             created_templates=created,
-            diverged=diverged,
+            diverged=bool(diverged_items),
         )
         AuditEvent.record(
-            record, AuditVerb.TEMPLATE_IMPORTED, actor=actor, meta={"diverged": diverged}
+            record,
+            AuditVerb.TEMPLATE_IMPORTED,
+            actor=actor,
+            meta={"diverged": bool(diverged_items), "skipped": diverged_items},
         )
     return record
 
@@ -1209,6 +1305,28 @@ def record_support_action(*, actor, location, action: str, reason: str, metadata
     return record
 
 
+def _purge_files(queryset, field_name: str) -> int:
+    """Delete stored files before their rows.
+
+    Django never removes the underlying file when a model with a FileField is
+    deleted, so retention was reporting rows purged while every "deleted"
+    evidence photo stayed on disk indefinitely.
+    """
+    removed = 0
+    for obj in queryset.exclude(**{field_name: ""}).exclude(**{f"{field_name}__isnull": True}).iterator():
+        file_field = getattr(obj, field_name)
+        if not file_field:
+            continue
+        try:
+            file_field.delete(save=False)
+            removed += 1
+        except (OSError, ValueError):
+            # A missing or unreachable blob must not stop the row purge; the
+            # point of retention is that the row goes away.
+            logger.exception("Retention could not delete %s for %s", field_name, obj.pk)
+    return removed
+
+
 def apply_retention_policy(policy, now=None) -> dict[str, int]:
     """Purge data past its retention window for one policy."""
     now = now or timezone.now()
@@ -1224,6 +1342,7 @@ def apply_retention_policy(policy, now=None) -> dict[str, int]:
         evidence_qs = evidence_qs.filter(location_id=policy.location_id)
     else:
         evidence_qs = evidence_qs.filter(organization_id=policy.organization_id)
+    results["evidence_files"] = _purge_files(evidence_qs, "file")
     results["evidence"] = evidence_qs.delete()[0]
 
     log_cutoff = now - timedelta(days=policy.manager_log_days)
@@ -1232,6 +1351,10 @@ def apply_retention_policy(policy, now=None) -> dict[str, int]:
         log_qs.filter(location_id=policy.location_id)
         if policy.location_id
         else log_qs.filter(organization_id=policy.organization_id)
+    )
+    # Evidence attached to these entries cascades away; its files would not.
+    results["log_evidence_files"] = _purge_files(
+        EvidenceArtifact.objects.filter(log_entry__in=log_qs), "file"
     )
     results["manager_log"] = log_qs.delete()[0]
 
@@ -1242,6 +1365,7 @@ def apply_retention_policy(policy, now=None) -> dict[str, int]:
         if policy.location_id
         else export_qs.filter(organization_id=policy.organization_id)
     )
+    results["export_files"] = _purge_files(export_qs, "artifact")
     results["exports"] = export_qs.delete()[0]
 
     audit_cutoff = now - timedelta(days=policy.audit_days)

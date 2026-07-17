@@ -133,6 +133,31 @@
     }
   }
 
+  // Build the replay payload for a queued form. Returns null when the action
+  // cannot honestly be represented offline.
+  function offlinePayload(form, data) {
+    const action = form.dataset.offlineAction;
+    if (action === "skip") return { reason: data.get("reason") || "" };
+    if (action !== "complete") return {};
+
+    const file = data.get("file");
+    if (file && file.size > 0) {
+      // A photo needs a live multipart upload. Queueing the completion without
+      // it would land a task in completion_pending_evidence with the photo lost.
+      return null;
+    }
+    const kind = data.get("kind");
+    if (!kind) return {};
+    return {
+      evidence: {
+        kind,
+        text_value: data.get("text_value") || "",
+        numeric_value: data.get("numeric_value") || null,
+      },
+      evidence_key: crypto.randomUUID(),
+    };
+  }
+
   // Intercept task action forms while offline so work is never lost mid-shift.
   function interceptTaskForms() {
     document.body.addEventListener("submit", async (event) => {
@@ -142,13 +167,19 @@
 
       event.preventDefault();
       const data = new FormData(form);
+      const payload = offlinePayload(form, data);
+      if (payload === null) {
+        notify("Photo evidence needs a connection. Reconnect, then submit this one again.");
+        return;
+      }
+
       await writeOne({
         idempotency_key: crypto.randomUUID(),
         action: form.dataset.offlineAction,
         task_id: Number(form.dataset.taskId),
         location_id: Number(form.dataset.locationId),
         captured_at: new Date().toISOString(),
-        payload: { reason: data.get("reason") || "" },
+        payload,
       });
       notify("Saved offline. It will sync when you're back online.");
       form.closest(".task-card")?.classList.add("task-queued");
@@ -166,8 +197,10 @@
     });
     window.addEventListener("offline", render);
 
+    // Registered from the root so the worker's scope covers the whole app;
+    // /static/shifts/sw.js could only ever control /static/shifts/.
     if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/static/shifts/sw.js").catch(() => {});
+      navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
     }
 
     // Clear every cache and queue on logout; floor tablets are shared devices.

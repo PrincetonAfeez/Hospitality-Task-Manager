@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from functools import wraps
 
 from django.contrib import messages
@@ -7,6 +8,7 @@ from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import Http404, HttpRequest, HttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.templatetags.static import static
 from django.views.decorators.http import require_POST
 
 from .enums import SHIFT_TRANSITIONS, CapabilityTier, EvidenceKind
@@ -94,8 +96,18 @@ def _error_text(exc) -> str:
     return str(exc)
 
 
+def _remember_location(request: HttpRequest, obj) -> None:
+    """Record which location the request resolved to.
+
+    _redirect_back used to read a `location_id` POST field that no template ever
+    submitted, so every domain error bounced the operator to the global
+    dashboard instead of back to the location they were working.
+    """
+    request.shift_os_location_id = getattr(obj, "location_id", None)
+
+
 def _redirect_back(request: HttpRequest):
-    location_id = request.POST.get("location_id") or request.GET.get("location_id")
+    location_id = getattr(request, "shift_os_location_id", None)
     if location_id:
         return redirect("shift_dashboard_location", location_id=location_id)
     return redirect("shift_dashboard")
@@ -142,6 +154,7 @@ def shift_action(request: HttpRequest, shift_id: int, action: str) -> HttpRespon
     if action not in SHIFT_TRANSITIONS:
         raise Http404
     shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
+    _remember_location(request, shift)
     require_tier(request.user, shift.location, SHIFT_ACTION_TIERS.get(action, CapabilityTier.MANAGER))
     form = ShiftActionForm(request.POST, requires_reason=SHIFT_TRANSITIONS[action])
     if not form.is_valid():
@@ -158,6 +171,7 @@ def task_action(request: HttpRequest, task_id: int, action: str) -> HttpResponse
     if action not in TASK_ACTIONS:
         raise Http404
     task = get_object_or_404(TaskInstance.objects.select_related("location"), pk=task_id)
+    _remember_location(request, task)
     require_member(request.user, task.location)
 
     if action == "start":
@@ -207,6 +221,7 @@ def _attach_inline_evidence(request: HttpRequest, task: TaskInstance) -> None:
 @_guard_domain_errors
 def create_log(request: HttpRequest, shift_id: int) -> HttpResponse:
     shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
+    _remember_location(request, shift)
     require_member(request.user, shift.location)
     form = ManagerLogForm(request.POST)
     if form.is_valid():
@@ -228,6 +243,7 @@ def create_log(request: HttpRequest, shift_id: int) -> HttpResponse:
 @_guard_domain_errors
 def resolve_log(request: HttpRequest, entry_id: int) -> HttpResponse:
     entry = get_object_or_404(ManagerLogEntry.objects.select_related("location"), pk=entry_id)
+    _remember_location(request, entry)
     resolve_log_entry(entry, actor=request.user)
     return redirect("shift_dashboard_location", location_id=entry.location_id)
 
@@ -237,6 +253,7 @@ def resolve_log(request: HttpRequest, entry_id: int) -> HttpResponse:
 @_guard_domain_errors
 def update_86(request: HttpRequest, shift_id: int) -> HttpResponse:
     shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
+    _remember_location(request, shift)
     require_member(request.user, shift.location)
     form = EightySixForm(request.POST, location=shift.location)
     if form.is_valid():
@@ -259,6 +276,7 @@ def update_86(request: HttpRequest, shift_id: int) -> HttpResponse:
 @_guard_domain_errors
 def create_incident(request: HttpRequest, shift_id: int) -> HttpResponse:
     shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
+    _remember_location(request, shift)
     require_member(request.user, shift.location)
     form = IncidentForm(request.POST)
     if form.is_valid():
@@ -279,6 +297,7 @@ def create_incident(request: HttpRequest, shift_id: int) -> HttpResponse:
 @_guard_domain_errors
 def handoff_preview(request: HttpRequest, shift_id: int) -> HttpResponse:
     shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
+    _remember_location(request, shift)
     require_tier(request.user, shift.location, CapabilityTier.MANAGER)
     packet = getattr(shift, "handoff_packet", None)
     return render(request, "shifts/handoff.html", {"shift": shift, "packet": packet})
@@ -295,6 +314,7 @@ def freeze_handoff(request: HttpRequest, shift_id: int) -> HttpResponse:
     could never actually be created.
     """
     shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
+    _remember_location(request, shift)
     require_tier(request.user, shift.location, CapabilityTier.MANAGER)
     freeze_handoff_packet(shift, actor=request.user)
     messages.success(request, "Handoff packet frozen.")
@@ -306,6 +326,7 @@ def freeze_handoff(request: HttpRequest, shift_id: int) -> HttpResponse:
 @_guard_domain_errors
 def send_handoff(request: HttpRequest, shift_id: int) -> HttpResponse:
     shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
+    _remember_location(request, shift)
     require_tier(request.user, shift.location, CapabilityTier.MANAGER)
     packet = getattr(shift, "handoff_packet", None)
     if packet is None:
@@ -325,3 +346,31 @@ def read_notifications(request: HttpRequest, location_id: int) -> HttpResponse:
     location = get_object_or_404(accessible_locations(request.user), pk=location_id)
     mark_notifications_read(request.user, location=location)
     return redirect("shift_dashboard_location", location_id=location.pk)
+
+
+def service_worker(request: HttpRequest) -> HttpResponse:
+    """Serve the service worker from the origin root.
+
+    A worker's scope is capped by the path it is served from, so the previous
+    /static/shifts/sw.js could only ever control /static/shifts/ -- its
+    navigation handling was dead. Rendering it as a template also lets the
+    precache list resolve to the same hashed URLs the pages actually request.
+    """
+    assets = [
+        static("shifts/app.css"),
+        static("shifts/app.js"),
+        static("shifts/htmx.min.js"),
+        static("shifts/offline.html"),
+    ]
+    # Version the cache by asset content so a deploy invalidates it exactly once.
+    cache_version = "shift-os-" + hashlib.sha256("|".join(assets).encode()).hexdigest()[:12]
+    response = render(
+        request,
+        "shifts/sw.js",
+        {"cache_version": cache_version},
+        content_type="application/javascript",
+    )
+    # Never let a proxy pin an old worker; the browser revalidates on every load.
+    response["Cache-Control"] = "no-cache, max-age=0"
+    response["Service-Worker-Allowed"] = "/"
+    return response

@@ -31,7 +31,49 @@ def _owned_organization_ids(request):
     )
 
 
-class TenantScopedAdmin(admin.ModelAdmin):
+class TenantRelationScopingMixin:
+    """Scope related-object choices, not just the changelist.
+
+    get_queryset() only filters the *list* view. Without this, the add/change
+    form's FK and M2M widgets still offered every tenant's rows, so an operator
+    could create records against a location they do not belong to -- the same
+    cross-tenant hole the changelist filter was meant to close.
+    """
+
+    def _scope_related_queryset(self, db_field, request, queryset):
+        allowed = _owned_location_ids(request)
+        if allowed is None:
+            return queryset
+        model = db_field.remote_field.model
+        if model is models.Location:
+            return queryset.filter(id__in=allowed)
+        if model is models.Organization:
+            return queryset.filter(id__in=_owned_organization_ids(request))
+        field_names = {f.name for f in model._meta.get_fields()}
+        if "location" in field_names:
+            return queryset.filter(location_id__in=allowed)
+        if "organization" in field_names:
+            return queryset.filter(organization_id__in=_owned_organization_ids(request))
+        return queryset
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        formfield = super().formfield_for_foreignkey(db_field, request, **kwargs)
+        if formfield is not None and hasattr(formfield, "queryset"):
+            formfield.queryset = self._scope_related_queryset(
+                db_field, request, formfield.queryset
+            )
+        return formfield
+
+    def formfield_for_manytomany(self, db_field, request, **kwargs):
+        formfield = super().formfield_for_manytomany(db_field, request, **kwargs)
+        if formfield is not None and hasattr(formfield, "queryset"):
+            formfield.queryset = self._scope_related_queryset(
+                db_field, request, formfield.queryset
+            )
+        return formfield
+
+
+class TenantScopedAdmin(TenantRelationScopingMixin, admin.ModelAdmin):
     """Restrict rows to locations the operator owns."""
 
     def get_queryset(self, request):
@@ -42,7 +84,7 @@ class TenantScopedAdmin(admin.ModelAdmin):
         return qs.filter(location_id__in=allowed)
 
 
-class OrganizationScopedAdmin(admin.ModelAdmin):
+class OrganizationScopedAdmin(TenantRelationScopingMixin, admin.ModelAdmin):
     """For models scoped by organization rather than by location."""
 
     def get_queryset(self, request):
@@ -67,7 +109,7 @@ class ReadOnlyTenantAdmin(TenantScopedAdmin):
 
 
 @admin.register(models.Organization)
-class OrganizationAdmin(admin.ModelAdmin):
+class OrganizationAdmin(TenantRelationScopingMixin, admin.ModelAdmin):
     list_display = ("name", "is_active", "created_at")
     list_filter = ("is_active",)
     search_fields = ("name", "billing_reference")
@@ -81,7 +123,7 @@ class OrganizationAdmin(admin.ModelAdmin):
 
 
 @admin.register(models.Location)
-class LocationAdmin(admin.ModelAdmin):
+class LocationAdmin(TenantRelationScopingMixin, admin.ModelAdmin):
     list_display = ("name", "organization", "timezone", "is_active")
     list_filter = ("is_active", "timezone")
     search_fields = ("name",)

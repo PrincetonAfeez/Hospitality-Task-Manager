@@ -20,14 +20,16 @@ class InsufficientTier(PermissionDenied):
 
 
 def membership_for(user, location: Location) -> Membership | None:
+    """Resolve a live membership. Deliberately uncached.
+
+    An earlier version memoised this on the user object. That is correct for the
+    span of one request but wrong for anything long-lived -- a Celery task or a
+    replay loop holding one user instance would keep authorising against a
+    membership that had since been revoked. Authorisation reads the database.
+    """
     if not getattr(user, "is_authenticated", False):
         return None
-    cache = getattr(user, "_membership_cache", None)
-    if cache is None:
-        cache = user._membership_cache = {}
-    if location.pk in cache:
-        return cache[location.pk]
-    membership = (
+    return (
         Membership.objects.filter(
             user=user,
             location=location,
@@ -41,8 +43,6 @@ def membership_for(user, location: Location) -> Membership | None:
         .prefetch_related("stations")
         .first()
     )
-    cache[location.pk] = membership
-    return membership
 
 
 def accessible_locations(user):

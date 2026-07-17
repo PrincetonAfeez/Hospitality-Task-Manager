@@ -38,6 +38,8 @@ Settings are environment-driven (`django-environ`), and **production is the defa
 | `DATABASE_URL` | *(SQLite)* | **Use PostgreSQL for anything concurrent** — see below. |
 | `CELERY_BROKER_URL` | `redis://localhost:6379/0` | |
 | `EVIDENCE_MAX_BYTES` | `10485760` | Upload cap for photo evidence. |
+| `EMAIL_HOST` | *(required in production)* | Handoff dispatch sends mail; boot fails without it unless `EMAIL_BACKEND` is set explicitly. Dev prints to the console. |
+| `CSRF_TRUSTED_ORIGINS` | *(derived from `ALLOWED_HOSTS`)* | Needed once TLS terminates at a proxy, or every form POST 403s. |
 
 ### PostgreSQL and row locking
 
@@ -66,12 +68,18 @@ celery -A config beat -l info
 
 ## Verification
 
+CI (`.github/workflows/ci.yml`) runs all of this on every push:
+
 ```powershell
-python manage.py check
 python -m ruff check .
-python -m pytest
-DJANGO_ENV=production SECRET_KEY=... python manage.py check --deploy
+python manage.py makemigrations --check --dry-run
+python -m pytest                      # 136 tests, coverage gate at 80%
+DJANGO_ENV=production SECRET_KEY=... EMAIL_HOST=... python manage.py check --deploy --fail-level WARNING
+DJANGO_ENV=production SECRET_KEY=... EMAIL_HOST=... python manage.py collectstatic --noinput
 ```
+
+`collectstatic` is in CI deliberately: the service worker's precache list is rendered
+through `{% static %}`, and hashed-asset wiring only breaks under production storage.
 
 ## Operational notes
 
@@ -82,9 +90,18 @@ DJANGO_ENV=production SECRET_KEY=... python manage.py check --deploy
   retention job.
 - **Integration secrets.** `IntegrationConnection.encrypted_secrets` is only encrypted if
   a KMS-backed field is configured. Until then, treat that table as sensitive at rest.
-- **Service worker.** Caches static assets only, never navigations. Do not add
-  credentialed responses to `sw.js` — a shared floor tablet would serve one user's
-  dashboard to the next.
+- **Service worker.** Rendered by a view at `/sw.js`, not served from `/static/`: a
+  worker's scope is capped by its own path, and the precache list must resolve to the
+  same hashed URLs the pages request. Caches static assets only, never navigations. Do
+  not add credentialed responses — a shared floor tablet would serve one user's dashboard
+  to the next.
+- **Retention deletes blobs, not just rows.** `FileField` never removes the underlying
+  file on delete, so `apply_retention_policy` purges storage explicitly. Any new
+  `FileField` must be added to that sweep or its files will outlive their retention
+  window.
+- **Offline replay is scope-gated like the online path.** It performs the same writes, so
+  it carries the same `required_scope_map`. Anything `/tasks/<id>/<action>/` refuses,
+  `/api/v1/offline/replay/` must refuse too — there is a parity test for this.
 
 ## Scope Notes
 

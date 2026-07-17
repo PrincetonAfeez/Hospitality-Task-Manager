@@ -297,7 +297,7 @@ class TenantIsolationTests(TestCase):
         self.a.location.is_active = False
         self.a.location.save()
         response = client.get("/")
-        self.assertContains(response, "", status_code=200)
+        self.assertEqual(response.status_code, 200)
         self.assertTemplateUsed(response, "shifts/no_access.html")
 
     def test_deactivated_organization_loses_access(self):

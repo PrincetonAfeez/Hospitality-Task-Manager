@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 
 from celery import shared_task
+from django.conf import settings
 from django.core.mail import EmailMessage
 from django.db import transaction
 
@@ -108,6 +109,7 @@ def _deliver(dispatch: HandoffDispatch) -> dict:
         message = EmailMessage(
             subject=f"Shift handoff - {snapshot.get('business_date')}",
             body=body,
+            from_email=settings.DEFAULT_FROM_EMAIL,
             to=[dispatch.recipient],
         )
         sent = message.send(fail_silently=False)

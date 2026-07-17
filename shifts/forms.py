@@ -54,15 +54,16 @@ class ManagerLogForm(forms.ModelForm):
 class EightySixForm(forms.ModelForm):
     class Meta:
         model = EightySixItem
-        fields = ["item_name", "state", "station", "reason", "expected_return", "visible_to_foh", "visible_to_boh"]
+        # visible_to_foh/visible_to_boh are model-level settings the dashboard
+        # does not surface and create_or_update_86 does not read; declaring
+        # them here only posted them as unchecked (False) on every update.
+        fields = ["item_name", "state", "station", "reason", "expected_return"]
         widgets = {
             "item_name": forms.TextInput(attrs={"class": "field", "placeholder": "Item name"}),
             "state": forms.Select(attrs={"class": "field"}),
             "station": forms.Select(attrs={"class": "field"}),
             "reason": forms.TextInput(attrs={"class": "field", "placeholder": "Reason"}),
             "expected_return": forms.DateTimeInput(attrs={"type": "datetime-local", "class": "field"}),
-            "visible_to_foh": forms.CheckboxInput(attrs={"class": "checkbox"}),
-            "visible_to_boh": forms.CheckboxInput(attrs={"class": "checkbox"}),
         }
 
     def __init__(self, *args, location=None, **kwargs):
