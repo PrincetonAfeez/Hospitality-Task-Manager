@@ -2,6 +2,7 @@ from django.urls import path
 from rest_framework.routers import DefaultRouter
 
 from .api import (
+    ExportViewSet,
     LocationViewSet,
     ManagerLogViewSet,
     NotificationViewSet,
@@ -14,6 +15,7 @@ router.register("locations", LocationViewSet, basename="api-locations")
 router.register("tasks", TaskViewSet, basename="api-tasks")
 router.register("manager-log", ManagerLogViewSet, basename="api-manager-log")
 router.register("notifications", NotificationViewSet, basename="api-notifications")
+router.register("exports", ExportViewSet, basename="api-exports")
 
 urlpatterns = router.urls + [
     path("offline/replay/", OfflineReplayView.as_view(), name="api-offline-replay"),

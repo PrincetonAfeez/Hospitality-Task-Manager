@@ -121,9 +121,28 @@ class TenantScoped(TimeStamped):
         instance = super().from_db(db, field_names, values)
         # Remember the tenancy we loaded with, so save() can tell whether this
         # write is trying to move the row to a different location.
-        instance._loaded_location_id = getattr(instance, "location_id", None)
-        instance._loaded_organization_id = instance.organization_id
+        #
+        # Read the raw loaded columns, never getattr: on a deferred field
+        # (.only()/.defer()) getattr fires DeferredAttribute -> refresh_from_db
+        # -> from_db -> getattr, which recursed until the stack blew. A column
+        # that was not loaded is simply absent here, and _reconcile_tenant
+        # falls back to verifying against the database.
+        loaded = dict(zip(field_names, values))
+        instance._loaded_location_id = loaded.get("location_id")
+        instance._loaded_organization_id = loaded.get("organization_id")
+        instance._tenancy_fully_loaded = (
+            "organization_id" in loaded
+            and ("location_id" in loaded or not cls._has_location_field())
+        )
         return instance
+
+    @classmethod
+    def _has_location_field(cls) -> bool:
+        try:
+            cls._meta.get_field("location")
+        except FieldDoesNotExist:
+            return False
+        return True
 
     def _reconcile_tenant(self) -> bool:
         """Return True if organization was derived from the location.
@@ -154,8 +173,11 @@ class TenantScoped(TimeStamped):
 
         loaded_location_id = getattr(self, "_loaded_location_id", None)
         loaded_organization_id = getattr(self, "_loaded_organization_id", None)
+        # A partially-loaded row cannot vouch for its own tenancy, so it is
+        # never treated as unchanged.
         tenancy_moved = (
-            self.location_id != loaded_location_id
+            not getattr(self, "_tenancy_fully_loaded", False)
+            or self.location_id != loaded_location_id
             or self.organization_id != loaded_organization_id
         )
 
@@ -191,6 +213,19 @@ class TenantScoped(TimeStamped):
         # This row's tenancy is now what is on disk.
         self._loaded_location_id = getattr(self, "location_id", None)
         self._loaded_organization_id = self.organization_id
+        self._tenancy_fully_loaded = True
+
+    def refresh_from_db(self, using=None, fields=None, **kwargs):
+        super().refresh_from_db(using=using, fields=fields, **kwargs)
+        # Only a *full* refresh re-establishes tenancy. A partial refresh is how
+        # Django loads a single deferred field (DeferredAttribute.__get__ calls
+        # refresh_from_db(fields=[name])); re-stamping there would adopt whatever
+        # the caller had just assigned as though it came from the database, and
+        # silently bless a cross-tenant move.
+        if fields is None:
+            self._loaded_location_id = getattr(self, "location_id", None)
+            self._loaded_organization_id = self.organization_id
+            self._tenancy_fully_loaded = True
 
 
 class Location(TenantScoped):

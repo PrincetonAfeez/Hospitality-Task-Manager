@@ -476,6 +476,8 @@ class OutboxDeliverySemanticsTests(TestCase):
         self.assertEqual(OutboxEvent.objects.get().state, OutboxState.NO_SUBSCRIBER)
 
     def test_a_connected_subscriber_yields_sent(self):
+        from unittest.mock import patch
+
         from shifts.models import IntegrationConnection
         from shifts.enums import IntegrationStatus
         from shifts.services import drain_outbox
@@ -485,7 +487,18 @@ class OutboxDeliverySemanticsTests(TestCase):
             status=IntegrationStatus.CONNECTED, config={"url": "https://example.com/h"},
         )
         OutboxEvent.objects.create(organization=self.t.org, event_type="X", payload={})
-        result = drain_outbox()
+
+        class _Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        with patch("shifts.services.urllib.request.urlopen", lambda req, timeout=None: _Resp()):
+            result = drain_outbox()
         self.assertEqual(result["sent"], 1)
         self.assertEqual(OutboxEvent.objects.get().state, OutboxState.SENT)
 

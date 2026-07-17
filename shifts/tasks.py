@@ -55,6 +55,25 @@ def sweep_escalations():
     return {"fired": sweep_escalations_service()}
 
 
+@shared_task(bind=True, max_retries=3)
+def build_export(self, export_run_id: int):
+    """Render a queued export off the request path."""
+    from .models import ExportRun
+    from .services import generate_export
+
+    run = ExportRun.objects.select_related("location").filter(pk=export_run_id).first()
+    if run is None:
+        return {"missing": export_run_id}
+    if run.status in (RunState.SUCCEEDED, RunState.RUNNING):
+        return {"already_handled": export_run_id, "status": run.status}
+    try:
+        generate_export(run)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Export %s failed", export_run_id)
+        raise self.retry(exc=exc, countdown=min(2**self.request.retries * 10, 300))
+    return {"exported": export_run_id, "rows": run.row_count}
+
+
 @shared_task
 def apply_retention_policies():
     results = {}

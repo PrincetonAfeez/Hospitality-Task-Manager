@@ -7,8 +7,13 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import hmac
 import io
+import json
 import logging
+import tempfile
+import urllib.error
+import urllib.request
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Iterable
@@ -84,6 +89,10 @@ from .models import (
 from .policies import can_see_task, require_member, require_tier
 
 logger = logging.getLogger(__name__)
+
+
+class WebhookDeliveryError(Exception):
+    """A subscriber did not accept an outbox event; drain_outbox will retry."""
 
 
 def locked(queryset):
@@ -883,26 +892,73 @@ def drain_outbox(limit: int = 100, now=None) -> dict[str, int]:
     }
 
 
-def publish_outbox_event(event: OutboxEvent) -> int:
-    """Deliver one event to configured webhook integrations.
+def _sign_webhook(secret: str, timestamp: str, body: bytes) -> str:
+    """HMAC over timestamp+body so a receiver can authenticate and de-replay."""
+    mac = hmac.new(secret.encode(), f"{timestamp}.".encode() + body, hashlib.sha256)
+    return f"t={timestamp},v1={mac.hexdigest()}"
 
-    Returns the number of subscribers delivered to. Kept deliberately small: the
-    transport is the part deployments swap out.
+
+def publish_outbox_event(event: OutboxEvent, timeout: float | None = None) -> int:
+    """POST one event to every connected webhook integration.
+
+    Returns the number of subscribers that accepted it. Raises if any delivery
+    fails, so drain_outbox applies its backoff and the event is retried rather
+    than being marked delivered on the strength of a log line -- which is what
+    this used to do.
     """
-    integrations = IntegrationConnection.objects.filter(
-        organization=event.organization,
-        status=IntegrationStatus.CONNECTED,
-        provider="webhook",
-    )
-    delivered = 0
-    for integration in integrations:
-        logger.info(
-            "outbox.publish event=%s type=%s -> %s",
-            event.pk,
-            event.event_type,
-            integration.config.get("url", "<unset>"),
+    integrations = list(
+        IntegrationConnection.objects.filter(
+            organization=event.organization,
+            status=IntegrationStatus.CONNECTED,
+            provider="webhook",
         )
-        delivered += 1
+    )
+    if not integrations:
+        return 0
+
+    body = json.dumps(
+        {
+            "id": event.pk,
+            "type": event.event_type,
+            "created_at": event.created_at.isoformat(),
+            "payload": event.payload,
+        },
+        sort_keys=True,
+    ).encode()
+    timestamp = str(int(timezone.now().timestamp()))
+    timeout = timeout or settings.WEBHOOK_TIMEOUT_SECONDS
+
+    delivered = 0
+    failures: list[str] = []
+    for integration in integrations:
+        url = (integration.config or {}).get("url")
+        if not url:
+            failures.append(f"{integration.pk}: no url configured")
+            continue
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "ShiftOS-Webhook/1",
+            "X-ShiftOS-Event": event.event_type,
+            "X-ShiftOS-Delivery": str(event.pk),
+        }
+        secret = (integration.encrypted_secrets or {}).get("signing_secret")
+        if secret:
+            headers["X-ShiftOS-Signature"] = _sign_webhook(secret, timestamp, body)
+
+        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                if 200 <= response.status < 300:
+                    delivered += 1
+                else:
+                    failures.append(f"{url}: HTTP {response.status}")
+        except urllib.error.HTTPError as exc:
+            failures.append(f"{url}: HTTP {exc.code}")
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            failures.append(f"{url}: {exc}")
+
+    if failures:
+        raise WebhookDeliveryError("; ".join(failures))
     return delivered
 
 
@@ -1190,22 +1246,56 @@ EXPORT_COLUMNS = {
 }
 
 
-def run_export(*, location, actor, kind: str, params: dict | None = None) -> ExportRun:
-    """Generate an export artifact synchronously and record the run."""
+def request_export(*, location, actor, kind: str, params: dict | None = None) -> ExportRun:
+    """Queue an export and return immediately.
+
+    Generation is not a request-time job: a year of audit trail is millions of
+    rows, and rendering it inline blocked a worker until the proxy timed the
+    caller out. The row lands PENDING and a Celery task fills it in.
+    """
     require_tier(actor, location, CapabilityTier.MANAGER)
     if kind not in ExportKind.values:
         raise DomainError(f"Unknown export kind: {kind!r}.")
-    params = params or {}
     run = ExportRun.objects.create(
         organization=location.organization,
         location=location,
         kind=kind,
-        params=params,
-        status=RunState.RUNNING,
+        params=params or {},
+        status=RunState.PENDING,
         created_by=actor,
     )
+    from .tasks import build_export
+
+    transaction.on_commit(lambda: build_export.delay(run.pk))
+    return run
+
+
+def run_export(*, location, actor, kind: str, params: dict | None = None) -> ExportRun:
+    """Generate an export artifact synchronously and record the run.
+
+    Kept for the management/worker path. Request handlers should call
+    request_export instead.
+    """
+    require_tier(actor, location, CapabilityTier.MANAGER)
+    if kind not in ExportKind.values:
+        raise DomainError(f"Unknown export kind: {kind!r}.")
+    run = ExportRun.objects.create(
+        organization=location.organization,
+        location=location,
+        kind=kind,
+        params=params or {},
+        status=RunState.PENDING,
+        created_by=actor,
+    )
+    return generate_export(run)
+
+
+def generate_export(run: ExportRun) -> ExportRun:
+    """Render an already-recorded export run to its artifact."""
+    run.status = RunState.RUNNING
+    run.save(update_fields=["status", "updated_at"])
     try:
-        content, row_count = _render_export(location, kind, params)
+        handle, row_count = _render_export(run.location, run.kind, run.params or {})
     except Exception as exc:  # noqa: BLE001
         run.status = RunState.FAILED
         run.error = str(exc)[:2000]
@@ -1213,30 +1303,48 @@ def run_export(*, location, actor, kind: str, params: dict | None = None) -> Exp
         run.save()
         raise
 
-    from django.core.files.base import ContentFile
+    from django.core.files import File
 
-    filename = f"{kind}_{location.pk}_{timezone.now():%Y%m%d%H%M%S}.csv"
-    run.artifact.save(filename, ContentFile(content.encode()), save=False)
+    filename = f"{run.kind}_{run.location_id}_{timezone.now():%Y%m%d%H%M%S}.csv"
+    try:
+        run.artifact.save(filename, File(handle), save=False)
+    finally:
+        handle.close()
     run.row_count = row_count
     run.status = RunState.SUCCEEDED
     run.finished_at = timezone.now()
-    policy = location.retention_policies.first()
+    policy = run.location.retention_policies.first()
     run.expires_at = timezone.now() + timedelta(days=policy.exports_days if policy else 90)
     run.save()
-    AuditEvent.record(run, AuditVerb.EXPORT_RUN, actor=actor, meta={"kind": kind, "rows": row_count})
+    AuditEvent.record(
+        run, AuditVerb.EXPORT_RUN, actor=run.created_by, meta={"kind": run.kind, "rows": row_count}
+    )
     return run
 
 
-def _render_export(location, kind: str, params: dict) -> tuple[str, int]:
-    buffer = io.StringIO()
-    writer = csv.writer(buffer)
+def _render_export(location, kind: str, params: dict):
+    """Stream rows to a spooled temp file rather than building one giant string.
+
+    The previous version accumulated the whole CSV in a StringIO and then
+    encoded it, holding the export in memory twice over.
+    """
+    handle = tempfile.SpooledTemporaryFile(max_size=_EXPORT_SPOOL_BYTES, mode="w+b")
+    text = io.TextIOWrapper(handle, encoding="utf-8", newline="", write_through=True)
+    writer = csv.writer(text)
     writer.writerow(EXPORT_COLUMNS[kind])
-    rows = _export_rows(location, kind, params)
     count = 0
-    for row in rows:
+    for row in _export_rows(location, kind, params):
         writer.writerow(row)
         count += 1
-    return buffer.getvalue(), count
+    text.flush()
+    handle.seek(0)
+    # Detach so closing the wrapper does not close the file we hand back.
+    text.detach()
+    return handle, count
+
+
+#: Exports below this stay in RAM; larger ones spill to disk automatically.
+_EXPORT_SPOOL_BYTES = 8 * 1024 * 1024
 
 
 def _export_rows(location, kind: str, params: dict):

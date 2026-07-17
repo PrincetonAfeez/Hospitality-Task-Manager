@@ -231,6 +231,10 @@ if not IS_DEV and EMAIL_BACKEND.endswith("smtp.EmailBackend") and not EMAIL_HOST
         "Set EMAIL_HOST, or set EMAIL_BACKEND explicitly to opt out."
     )
 
+# Outbox webhook delivery. Short by design: drain_outbox runs every 30s and a
+# slow subscriber must not hold the worker.
+WEBHOOK_TIMEOUT_SECONDS = env("WEBHOOK_TIMEOUT_SECONDS", default=5.0)
+
 CELERY_BROKER_URL = env("CELERY_BROKER_URL", default="redis://localhost:6379/0")
 CELERY_RESULT_BACKEND = env("CELERY_RESULT_BACKEND", default=CELERY_BROKER_URL)
 CELERY_TASK_ALWAYS_EAGER = env("CELERY_TASK_ALWAYS_EAGER")

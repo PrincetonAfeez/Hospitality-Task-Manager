@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from django.core.exceptions import PermissionDenied, ValidationError as DjangoValidationError
+from django.http import FileResponse
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import mixins, serializers, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound
@@ -11,8 +13,17 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView, exception_handler
 
-from .enums import ApiScope, CapabilityTier
-from .models import ApiToken, DomainError, Location, ManagerLogEntry, Notification, Shift, TaskInstance
+from .enums import ApiScope, CapabilityTier, RunState
+from .models import (
+    ApiToken,
+    DomainError,
+    ExportRun,
+    Location,
+    ManagerLogEntry,
+    Notification,
+    Shift,
+    TaskInstance,
+)
 from .policies import InsufficientTier, NotAMember, accessible_locations, require_member, require_tier
 from .selectors import current_shift_for, dashboard_context, visible_tasks_for
 from .services import (
@@ -21,6 +32,7 @@ from .services import (
     mark_notifications_read,
     reopen_task,
     replay_offline_mutation,
+    request_export,
     resolve_log_entry,
     skip_task,
     start_task,
@@ -303,6 +315,71 @@ class NotificationViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
         ids = request.data.get("ids")
         count = mark_notifications_read(request.user, ids=ids)
         return Response({"marked_read": count})
+
+
+class ExportRunSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ExportRun
+        fields = [
+            "id", "kind", "status", "params", "row_count",
+            "error", "expires_at", "finished_at", "created_at",
+        ]
+        read_only_fields = [
+            "id", "status", "row_count", "error", "expires_at", "finished_at", "created_at",
+        ]
+
+
+class ExportViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.CreateModelMixin,
+    viewsets.GenericViewSet,
+):
+    """Request and poll CSV exports.
+
+    Creation queues the work and returns 202 with a PENDING run: generating a
+    year of audit trail inline would hold a worker until the caller timed out.
+    Poll the run, then fetch `download` once it succeeds.
+    """
+
+    serializer_class = ExportRunSerializer
+    permission_classes = [HasScope]
+    required_scope_map = {"read": ApiScope.READ_EXPORTS, "write": ApiScope.READ_EXPORTS}
+
+    def get_queryset(self):
+        return (
+            ExportRun.objects.filter(location__in=accessible_locations(self.request.user))
+            .select_related("location")
+            .order_by("-created_at")
+        )
+
+    def create(self, request, *args, **kwargs):
+        location = get_object_or_404(
+            accessible_locations(request.user), pk=request.data.get("location")
+        )
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        run = request_export(
+            location=location,
+            actor=request.user,
+            kind=serializer.validated_data["kind"],
+            params=serializer.validated_data.get("params") or {},
+        )
+        return Response(self.get_serializer(run).data, status=status.HTTP_202_ACCEPTED)
+
+    @action(detail=True, methods=["get"])
+    def download(self, request, pk=None):
+        run = self.get_object()
+        if run.status != RunState.SUCCEEDED or not run.artifact:
+            raise DRFValidationError({"detail": f"Export is {run.status}; nothing to download."})
+        if run.expires_at and run.expires_at <= timezone.now():
+            raise NotFound("This export has expired.")
+        # Served through the app, not a public MEDIA url: exports carry a whole
+        # tenant's audit trail and must stay behind authorization.
+        response = FileResponse(
+            run.artifact.open("rb"), as_attachment=True, filename=run.artifact.name.split("/")[-1]
+        )
+        return response
 
 
 class OfflineMutationSerializer(serializers.Serializer):

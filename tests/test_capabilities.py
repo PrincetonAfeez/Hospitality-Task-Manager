@@ -396,6 +396,21 @@ class OutboxDrainTests(TestCase):
         self.t = Tenant("Drain")
         OutboxEvent.objects.all().delete()
 
+    def _accepting_subscriber(self):
+        """Stand in for a receiver that 200s. The transport really does POST now."""
+        from unittest.mock import patch
+
+        class _Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        return patch("shifts.services.urllib.request.urlopen", lambda req, timeout=None: _Resp())
+
     def test_pending_events_are_published(self):
         from shifts.enums import IntegrationStatus
         from shifts.models import IntegrationConnection
@@ -406,7 +421,8 @@ class OutboxDrainTests(TestCase):
             status=IntegrationStatus.CONNECTED, config={"url": "https://example.com/h"},
         )
         OutboxEvent.objects.create(organization=self.t.org, event_type="TaskCompleted", payload={})
-        result = drain_outbox()
+        with self._accepting_subscriber():
+            result = drain_outbox()
         self.assertEqual(result["sent"], 1)
         self.assertEqual(OutboxEvent.objects.get().state, OutboxState.SENT)
 
@@ -455,10 +471,12 @@ class OutboxDrainTests(TestCase):
         event = OutboxEvent.objects.create(
             organization=self.t.org, event_type="X", payload={}
         )
-        with self.assertLogs("shifts.services", level="INFO") as logs:
-            IntegrationConnection.objects.update(status=IntegrationStatus.CONNECTED)
-            publish_outbox_event(event)
-        self.assertTrue(any("example.com/hook" in line for line in logs.output))
+        # Disabled: not a subscriber, and no request is attempted.
+        self.assertEqual(publish_outbox_event(event), 0)
+
+        IntegrationConnection.objects.update(status=IntegrationStatus.CONNECTED)
+        with self._accepting_subscriber():
+            self.assertEqual(publish_outbox_event(event), 1)
 
 
 class ScheduledJobTests(TestCase):

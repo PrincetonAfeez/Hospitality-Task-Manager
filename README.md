@@ -6,7 +6,7 @@ Hospitality Task Manager built from `Hospitality Task Manager.md`: a Django + HT
 - Guarded shift and task transition methods with audit/domain/outbox side effects.
 - Transactional services shared by web, API, and Celery tasks.
 - Mobile-first HTMX dashboard for opening/running/closing work, station tasks, evidence, manager log, 86 board, incidents, and handoff.
-- DRF `/api/v1/` endpoints for locations, dashboards, tasks, task transitions, manager-log entries, notifications, and offline replay.
+- DRF `/api/v1/` endpoints for locations, dashboards, tasks, task transitions, manager-log entries, notifications, CSV exports, and offline replay.
 - Session and `Bearer` API-token authentication with per-token scopes.
 - Demo seed data for a realistic dinner service.
 
@@ -39,6 +39,7 @@ Settings are environment-driven (`django-environ`), and **production is the defa
 | `CELERY_BROKER_URL` | `redis://localhost:6379/0` | |
 | `EVIDENCE_MAX_BYTES` | `10485760` | Upload cap for photo evidence. Also cap the body at the reverse proxy: the app-level check trusts Content-Length. |
 | `EVIDENCE_MAX_PIXELS` | `50000000` | Decompression-bomb ceiling: a small file can declare a huge canvas. |
+| `WEBHOOK_TIMEOUT_SECONDS` | `5.0` | Outbox delivery timeout; `drain_outbox` runs every 30s. |
 | `EMAIL_HOST` | *(required in production)* | Handoff dispatch sends mail; boot fails without it unless `EMAIL_BACKEND` is set explicitly. Dev prints to the console. |
 | `CSRF_TRUSTED_ORIGINS` | *(derived from `ALLOWED_HOSTS`)* | Needed once TLS terminates at a proxy, or every form POST 403s. |
 
@@ -61,6 +62,7 @@ Celery beat drives six jobs (`config/settings.py::CELERY_BEAT_SCHEDULE`):
 | `drain_outbox` | 30 s | Publish `OutboxEvent` rows with backoff. |
 | `sweep_escalations` | 2 min | Fire `EscalationRule` crossings, honouring quiet hours. |
 | `apply_retention_policies` | daily | Purge data past its `DataRetentionPolicy` window. |
+| `build_export` | on demand | Render a queued `ExportRun` off the request path. |
 
 ```powershell
 celery -A config worker -l info
@@ -74,7 +76,7 @@ CI (`.github/workflows/ci.yml`) runs all of this on every push, **against both S
 ```powershell
 python -m ruff check .
 python manage.py makemigrations --check --dry-run
-python -m pytest                      # 174 tests, coverage gate at 80%
+python -m pytest                      # 202 tests, coverage gate at 80%
 DATABASE_URL=postgres://... python -m pytest   # and again on the real database
 DJANGO_ENV=production SECRET_KEY=... EMAIL_HOST=... python manage.py check --deploy --fail-level WARNING
 DJANGO_ENV=production SECRET_KEY=... EMAIL_HOST=... python manage.py collectstatic --noinput
@@ -107,17 +109,20 @@ Two CI choices are deliberate, and both exist because a green suite lied:
   file on delete, so `apply_retention_policy` purges storage explicitly. Any new
   `FileField` must be added to that sweep or its files will outlive their retention
   window.
+- **Exports run on a worker.** `request_export` queues; `build_export` renders. A year of
+  audit trail is millions of rows -- never render one inline, and never buffer the whole
+  CSV in memory (`_render_export` streams to a spooled temp file).
 - **Offline replay is scope-gated like the online path.** It performs the same writes, so
   it carries the same `required_scope_map`. Anything `/tasks/<id>/<action>/` refuses,
   `/api/v1/offline/replay/` must refuse too — there is a parity test for this.
 
 ## Scope Notes
 
-The current build is a complete foundation and working operating-floor slice. Exports
-are generated as CSV synchronously (PDF rendering and object-storage offload are not yet
-implemented), the webhook outbox transport logs rather than posts (events with no
-connected subscriber land in `NO_SUBSCRIBER`, not `SENT`), and POS/reservation imports
-are recorded verbatim without projection onto domain objects.
+The current build is a complete foundation and working operating-floor slice. Exports are
+CSV only (no PDF rendering) and are written to the configured file storage; the outbox
+posts signed JSON to connected webhook integrations, and events with no connected
+subscriber land in `NO_SUBSCRIBER` rather than `SENT`. POS/reservation imports are
+recorded verbatim without projection onto domain objects.
 
 Photo evidence is online-only: it needs a live multipart upload, so the client refuses to
 queue a completion carrying a file rather than silently losing the image. Text and numeric
