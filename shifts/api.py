@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied, ValidationError as DjangoValidationError
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
@@ -13,9 +14,17 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView, exception_handler
 
-from .enums import ApiScope, CapabilityTier, RunState
+from .enums import (
+    OPEN_CAPA_STATES,
+    ApiScope,
+    CapabilityTier,
+    CorrectiveActionKind,
+    Priority,
+    RunState,
+)
 from .models import (
     ApiToken,
+    CorrectiveAction,
     DomainError,
     ExportRun,
     Location,
@@ -27,15 +36,21 @@ from .models import (
 from .policies import InsufficientTier, NotAMember, accessible_locations, require_member, require_tier
 from .selectors import current_shift_for, dashboard_context, visible_tasks_for
 from .services import (
+    assign_corrective_action,
+    cancel_corrective_action,
     complete_task,
     create_log_entry,
     mark_notifications_read,
+    raise_corrective_action,
     reopen_task,
     replay_offline_mutation,
     request_export,
+    resolve_corrective_action,
     resolve_log_entry,
     skip_task,
+    start_corrective_action,
     start_task,
+    verify_corrective_action,
     verify_task,
 )
 
@@ -389,6 +404,122 @@ class OfflineMutationSerializer(serializers.Serializer):
     location_id = serializers.IntegerField()
     captured_at = serializers.DateTimeField(required=False, allow_null=True)
     payload = serializers.DictField(required=False, default=dict)
+
+
+class CorrectiveActionSerializer(serializers.ModelSerializer):
+    is_overdue = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = CorrectiveAction
+        fields = [
+            "id", "location", "shift", "source", "source_type", "source_id",
+            "kind", "severity", "title", "description", "state",
+            "assigned_to", "due_at", "raised_by", "root_cause", "resolution_notes",
+            "resolved_by", "resolved_at", "verified_by", "verified_at",
+            "is_overdue", "created_at",
+        ]
+        read_only_fields = [
+            "id", "source", "source_type", "source_id", "state", "raised_by",
+            "root_cause", "resolution_notes", "resolved_by", "resolved_at",
+            "verified_by", "verified_at", "is_overdue", "created_at",
+        ]
+
+
+class CorrectiveActionResolveSerializer(serializers.Serializer):
+    root_cause = serializers.CharField(min_length=3, max_length=2000, trim_whitespace=True)
+    notes = serializers.CharField(required=False, allow_blank=True, max_length=2000)
+
+
+class CorrectiveActionViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.CreateModelMixin,
+    viewsets.GenericViewSet,
+):
+    """Raise, assign, work, resolve and verify corrective actions.
+
+    Incidents and standard misses auto-raise these; managers can also raise one
+    by hand. Every transition is guarded and audited.
+    """
+
+    serializer_class = CorrectiveActionSerializer
+    permission_classes = [HasScope]
+    required_scope_map = {
+        "read": ApiScope.READ_CORRECTIVE_ACTIONS,
+        "write": ApiScope.WRITE_CORRECTIVE_ACTIONS,
+    }
+
+    def get_queryset(self):
+        qs = CorrectiveAction.objects.filter(
+            location__in=accessible_locations(self.request.user)
+        ).select_related("location", "assigned_to", "raised_by", "resolved_by", "verified_by")
+        if self.request.query_params.get("open") == "true":
+            qs = qs.filter(state__in=OPEN_CAPA_STATES)
+        return qs.order_by("-created_at")
+
+    def create(self, request, *args, **kwargs):
+        location = get_object_or_404(
+            accessible_locations(request.user), pk=request.data.get("location")
+        )
+        require_tier(request.user, location, CapabilityTier.MANAGER)
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        capa = raise_corrective_action(
+            location=location,
+            actor=request.user,
+            title=data["title"],
+            kind=data.get("kind", CorrectiveActionKind.GENERAL),
+            severity=data.get("severity", Priority.MEDIUM),
+            description=data.get("description", ""),
+            assigned_to=data.get("assigned_to"),
+            due_at=data.get("due_at"),
+        )
+        return Response(self.get_serializer(capa).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["post"])
+    def assign(self, request, pk=None):
+        capa = self.get_object()
+        # Only a member of this location may be assigned; look the user up
+        # through the location's memberships so an arbitrary user id cannot be
+        # named.
+        assignee = get_object_or_404(
+            get_user_model().objects.filter(
+                memberships__location=capa.location, memberships__is_active=True
+            ).distinct(),
+            pk=request.data.get("assignee"),
+        )
+        capa = assign_corrective_action(capa, assignee, actor=request.user)
+        return Response(self.get_serializer(capa).data)
+
+    @action(detail=True, methods=["post"])
+    def start(self, request, pk=None):
+        capa = start_corrective_action(self.get_object(), actor=request.user)
+        return Response(self.get_serializer(capa).data)
+
+    @action(detail=True, methods=["post"])
+    def resolve(self, request, pk=None):
+        capa = self.get_object()
+        payload = CorrectiveActionResolveSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        capa = resolve_corrective_action(
+            capa, root_cause=payload.validated_data["root_cause"],
+            notes=payload.validated_data.get("notes", ""), actor=request.user,
+        )
+        return Response(self.get_serializer(capa).data)
+
+    @action(detail=True, methods=["post"])
+    def verify(self, request, pk=None):
+        capa = verify_corrective_action(self.get_object(), actor=request.user)
+        return Response(self.get_serializer(capa).data)
+
+    @action(detail=True, methods=["post"])
+    def cancel(self, request, pk=None):
+        capa = self.get_object()
+        payload = ReasonSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        capa = cancel_corrective_action(capa, reason=payload.validated_data["reason"], actor=request.user)
+        return Response(self.get_serializer(capa).data)
 
 
 class OfflineReplaySerializer(serializers.Serializer):

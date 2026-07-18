@@ -262,6 +262,7 @@ for model in [
     models.AvailabilityEvent,
     models.Incident,
     models.GuestRecoveryAction,
+    models.CorrectiveAction,
     models.ServiceStandard,
     models.TimingCheck,
     models.StandardMiss,

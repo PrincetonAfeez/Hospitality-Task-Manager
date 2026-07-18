@@ -1,6 +1,6 @@
 from django import forms
 
-from .models import EightySixItem, EvidenceArtifact, Incident, ManagerLogEntry
+from .models import CorrectiveAction, EightySixItem, EvidenceArtifact, Incident, ManagerLogEntry
 
 
 class ReasonForm(forms.Form):
@@ -81,4 +81,16 @@ class IncidentForm(forms.ModelForm):
             "severity": forms.Select(attrs={"class": "field"}),
             "summary": forms.TextInput(attrs={"class": "field", "placeholder": "Short summary"}),
             "details": forms.Textarea(attrs={"rows": 3, "class": "field", "placeholder": "Details and recovery notes"}),
+        }
+
+
+class CorrectiveActionForm(forms.ModelForm):
+    class Meta:
+        model = CorrectiveAction
+        fields = ["kind", "severity", "title", "description"]
+        widgets = {
+            "kind": forms.Select(attrs={"class": "field"}),
+            "severity": forms.Select(attrs={"class": "field"}),
+            "title": forms.TextInput(attrs={"class": "field", "placeholder": "What needs fixing?"}),
+            "description": forms.Textarea(attrs={"rows": 2, "class": "field", "placeholder": "Details"}),
         }

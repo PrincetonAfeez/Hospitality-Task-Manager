@@ -14,6 +14,7 @@ from django.views.decorators.http import require_POST
 
 from .enums import SHIFT_TRANSITIONS, CapabilityTier, EvidenceKind
 from .forms import (
+    CorrectiveActionForm,
     EightySixForm,
     EvidenceForm,
     IncidentForm,
@@ -22,6 +23,7 @@ from .forms import (
     ShiftActionForm,
 )
 from .models import (
+    CorrectiveAction,
     DomainError,
     Location,
     ManagerLogEntry,
@@ -46,13 +48,16 @@ from .services import (
     log_incident,
     mark_notifications_read,
     queue_handoff_dispatch,
+    raise_corrective_action,
     reject_task_evidence,
     reopen_task,
+    resolve_corrective_action,
     resolve_log_entry,
     resolve_offline_conflict,
     skip_task,
     start_task,
     transition_shift,
+    verify_corrective_action,
     verify_task,
 )
 
@@ -156,6 +161,7 @@ def shift_dashboard(request: HttpRequest, location_id=None) -> HttpResponse:
             "eighty_six_form": EightySixForm(location=location),
             "incident_form": IncidentForm(),
             "evidence_form": EvidenceForm(initial={"kind": EvidenceKind.TEXT}),
+            "corrective_action_form": CorrectiveActionForm(),
             "shift_transitions": SHIFT_TRANSITIONS,
         }
     )
@@ -398,6 +404,56 @@ def resolve_conflict(request: HttpRequest, conflict_id: int) -> HttpResponse:
     resolve_offline_conflict(conflict, actor=request.user, note=request.POST.get("note", ""))
     messages.success(request, "Conflict resolved.")
     return redirect("shift_dashboard_location", location_id=conflict.location_id)
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def corrective_action_create(request: HttpRequest, shift_id: int) -> HttpResponse:
+    shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
+    _remember_location(request, shift)
+    require_tier(request.user, shift.location, CapabilityTier.MANAGER)
+    form = CorrectiveActionForm(request.POST)
+    if form.is_valid():
+        raise_corrective_action(
+            location=shift.location,
+            actor=request.user,
+            title=form.cleaned_data["title"],
+            kind=form.cleaned_data["kind"],
+            severity=form.cleaned_data["severity"],
+            description=form.cleaned_data["description"],
+            shift=shift,
+        )
+    else:
+        messages.error(request, "Corrective action could not be saved.")
+    return redirect("shift_dashboard_location", location_id=shift.location_id)
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def corrective_action_resolve(request: HttpRequest, capa_id: int) -> HttpResponse:
+    capa = get_object_or_404(CorrectiveAction.objects.select_related("location"), pk=capa_id)
+    _remember_location(request, capa)
+    resolve_corrective_action(
+        capa,
+        root_cause=request.POST.get("root_cause", ""),
+        notes=request.POST.get("notes", ""),
+        actor=request.user,
+    )
+    messages.success(request, "Corrective action resolved; awaiting verification.")
+    return redirect("shift_dashboard_location", location_id=capa.location_id)
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def corrective_action_verify(request: HttpRequest, capa_id: int) -> HttpResponse:
+    capa = get_object_or_404(CorrectiveAction.objects.select_related("location"), pk=capa_id)
+    _remember_location(request, capa)
+    verify_corrective_action(capa, actor=request.user)
+    messages.success(request, "Corrective action verified.")
+    return redirect("shift_dashboard_location", location_id=capa.location_id)
 
 
 def service_worker(request: HttpRequest) -> HttpResponse:

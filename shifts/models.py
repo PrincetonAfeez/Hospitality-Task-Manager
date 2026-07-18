@@ -24,6 +24,9 @@ from .enums import (
     AvailabilityState,
     CapabilityTier,
     ConflictKind,
+    CorrectiveActionKind,
+    CorrectiveActionSource,
+    CorrectiveActionState,
     DispatchChannel,
     EscalationTarget,
     EvidenceKind,
@@ -1125,6 +1128,150 @@ class GuestRecoveryAction(TenantScoped):
 
     class Meta:
         ordering = ["-created_at"]
+
+
+class CorrectiveAction(TenantScoped):
+    """A tracked fix for something that went wrong: an incident, a missed
+    standard, an out-of-range reading, or a manager's own observation.
+
+    Incidents and standard misses were terminal records -- something was logged
+    and nothing came of it. A corrective action closes that loop: it is owned,
+    due, resolved with a root cause, and independently verified, and it surfaces
+    on the audit trail so a compliance review can show not just what went wrong
+    but that it was put right.
+
+    The source is a soft reference (type + id) in the same style as AuditEvent,
+    so any record can raise one without a forest of nullable foreign keys.
+    """
+
+    location = models.ForeignKey(
+        Location, on_delete=models.CASCADE, related_name="corrective_actions"
+    )
+    shift = models.ForeignKey(
+        Shift, on_delete=models.SET_NULL, null=True, blank=True, related_name="corrective_actions"
+    )
+    source = models.CharField(
+        max_length=20, choices=CorrectiveActionSource.choices, default=CorrectiveActionSource.MANUAL
+    )
+    source_type = models.CharField(max_length=80, blank=True)
+    source_id = models.CharField(max_length=80, blank=True)
+    kind = models.CharField(
+        max_length=20, choices=CorrectiveActionKind.choices, default=CorrectiveActionKind.GENERAL
+    )
+    severity = models.PositiveSmallIntegerField(choices=Priority.choices, default=Priority.MEDIUM)
+    title = models.CharField(max_length=240)
+    description = models.TextField(blank=True)
+    state = models.CharField(
+        max_length=20, choices=CorrectiveActionState.choices, default=CorrectiveActionState.OPEN
+    )
+    assigned_to = models.ForeignKey(
+        USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="assigned_corrective_actions"
+    )
+    due_at = models.DateTimeField(null=True, blank=True)
+    raised_by = models.ForeignKey(
+        USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="raised_corrective_actions"
+    )
+    root_cause = models.TextField(blank=True)
+    resolution_notes = models.TextField(blank=True)
+    resolved_by = models.ForeignKey(
+        USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="resolved_corrective_actions"
+    )
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    verified_by = models.ForeignKey(
+        USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="verified_corrective_actions"
+    )
+    verified_at = models.DateTimeField(null=True, blank=True)
+    cancelled_reason = models.CharField(max_length=240, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["location", "state"]),
+            models.Index(fields=["location", "state", "due_at"]),
+            models.Index(fields=["source_type", "source_id"]),
+        ]
+        constraints = [
+            # One open corrective action per source record: a standard miss that
+            # escalates repeatedly must not spawn a pile of duplicates.
+            models.UniqueConstraint(
+                fields=["source_type", "source_id"],
+                condition=models.Q(state__in=["open", "in_progress", "resolved"])
+                & ~models.Q(source_type=""),
+                name="uniq_open_capa_per_source",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return self.title
+
+    @property
+    def is_open(self) -> bool:
+        return self.state in (
+            CorrectiveActionState.OPEN,
+            CorrectiveActionState.IN_PROGRESS,
+            CorrectiveActionState.RESOLVED,
+        )
+
+    @property
+    def is_overdue(self) -> bool:
+        return bool(self.due_at and self.is_open and self.due_at < timezone.now())
+
+    def _require_state(self, *states: str) -> None:
+        if self.state not in states:
+            raise DomainError(
+                f"Corrective action must be in {states}; got {self.state}."
+            )
+
+    def link_source(self, obj, source: str) -> None:
+        self.source = source
+        self.source_type = obj.__class__.__name__
+        self.source_id = str(obj.pk)
+
+    def assign(self, assignee, actor=None) -> None:
+        self._require_state(CorrectiveActionState.OPEN, CorrectiveActionState.IN_PROGRESS)
+        self.assigned_to = assignee
+        AuditEvent.record(
+            self, AuditVerb.CAPA_ASSIGNED, actor=actor,
+            meta={"assignee": getattr(assignee, "pk", None)},
+        )
+
+    def start(self, actor=None) -> None:
+        self._require_state(CorrectiveActionState.OPEN)
+        self.state = CorrectiveActionState.IN_PROGRESS
+        if actor is not None and self.assigned_to_id is None:
+            self.assigned_to = actor
+        AuditEvent.record(self, AuditVerb.CAPA_STARTED, actor=actor)
+
+    def resolve(self, root_cause: str, notes: str = "", actor=None) -> None:
+        self._require_state(CorrectiveActionState.OPEN, CorrectiveActionState.IN_PROGRESS)
+        root_cause = require_reason(root_cause)
+        self.state = CorrectiveActionState.RESOLVED
+        self.root_cause = root_cause
+        self.resolution_notes = notes
+        self.resolved_by = actor
+        self.resolved_at = timezone.now()
+        AuditEvent.record(self, AuditVerb.CAPA_RESOLVED, actor=actor, meta={"root_cause": root_cause})
+        DomainEvent.record(self, "CorrectiveActionResolved", actor=actor)
+
+    def verify(self, actor=None) -> None:
+        self._require_state(CorrectiveActionState.RESOLVED)
+        if actor is not None and self.resolved_by_id == getattr(actor, "pk", None):
+            raise DomainError("A corrective action must be verified by someone other than its resolver.")
+        self.state = CorrectiveActionState.VERIFIED
+        self.verified_by = actor
+        self.verified_at = timezone.now()
+        AuditEvent.record(self, AuditVerb.CAPA_VERIFIED, actor=actor)
+        DomainEvent.record(self, "CorrectiveActionVerified", actor=actor)
+
+    def cancel(self, reason: str, actor=None) -> None:
+        self._require_state(
+            CorrectiveActionState.OPEN,
+            CorrectiveActionState.IN_PROGRESS,
+            CorrectiveActionState.RESOLVED,
+        )
+        self.cancelled_reason = require_reason(reason)
+        self.state = CorrectiveActionState.CANCELLED
+        AuditEvent.record(self, AuditVerb.CAPA_CANCELLED, actor=actor, meta={"reason": self.cancelled_reason})
 
 
 class ServiceStandard(TenantScoped):

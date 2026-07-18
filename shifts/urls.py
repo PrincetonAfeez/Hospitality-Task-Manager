@@ -22,6 +22,21 @@ urlpatterns = [
         views.resolve_conflict,
         name="resolve_conflict",
     ),
+    path(
+        "shifts/<int:shift_id>/corrective-actions/",
+        views.corrective_action_create,
+        name="corrective_action_create",
+    ),
+    path(
+        "corrective-actions/<int:capa_id>/resolve/",
+        views.corrective_action_resolve,
+        name="corrective_action_resolve",
+    ),
+    path(
+        "corrective-actions/<int:capa_id>/verify/",
+        views.corrective_action_verify,
+        name="corrective_action_verify",
+    ),
     path("tasks/<int:task_id>/<str:action>/", views.task_action, name="task_action"),
     # Must stay last: <str:action> matches "log", "86", "incidents" and
     # "handoff" too, and previously sat above those literal routes -- so every

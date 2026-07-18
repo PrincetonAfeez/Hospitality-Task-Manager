@@ -28,10 +28,13 @@ from django.utils.text import slugify
 from .business_time import business_date_for
 from .enums import (
     ACTIVE_SHIFT_STATES,
+    OPEN_CAPA_STATES,
     AuditVerb,
     AvailabilityState,
     CapabilityTier,
     ConflictKind,
+    CorrectiveActionKind,
+    CorrectiveActionSource,
     EscalationTarget,
     EvidenceKind,
     EvidenceStatus,
@@ -59,6 +62,7 @@ from .models import (
     AuditEvent,
     AvailabilityEvent,
     ChecklistTemplate,
+    CorrectiveAction,
     DomainError,
     DomainEvent,
     EightySixItem,
@@ -514,7 +518,30 @@ def log_incident(
             actor=actor,
             payload={"severity": incident.severity, "category": incident.category},
         )
+        # A serious incident is not closed by logging it: raise a tracked fix.
+        if severity >= Priority.HIGH:
+            raise_corrective_action(
+                location=shift.location,
+                actor=actor,
+                title=f"Incident follow-up: {summary}"[:240],
+                kind=_capa_kind_for_incident(category),
+                severity=severity,
+                description=details,
+                shift=shift,
+                source=CorrectiveActionSource.INCIDENT,
+                source_obj=incident,
+            )
     return incident
+
+
+def _capa_kind_for_incident(category: str) -> str:
+    mapping = {
+        IncidentCategory.SAFETY: CorrectiveActionKind.SAFETY,
+        IncidentCategory.EQUIPMENT: CorrectiveActionKind.EQUIPMENT,
+        IncidentCategory.FOOD_QUALITY: CorrectiveActionKind.FOOD_SAFETY,
+        IncidentCategory.COMP_VOID: CorrectiveActionKind.SECURITY,
+    }
+    return mapping.get(category, CorrectiveActionKind.GENERAL)
 
 
 def resolve_incident(incident: Incident, actor=None, notes: str = "") -> Incident:
@@ -549,6 +576,156 @@ def record_recovery_action(
             action, AuditVerb.RECOVERY_RECORDED, actor=actor, meta={"type": action_type}
         )
     return action
+
+
+# --- Corrective actions (CAPA) ----------------------------------------------
+
+#: How long by default an operator has to close a corrective action, by
+#: severity. A critical food-safety issue is not a "get to it next week" item.
+CAPA_DUE_HOURS = {
+    Priority.CRITICAL: 4,
+    Priority.HIGH: 24,
+    Priority.MEDIUM: 72,
+    Priority.LOW: 168,
+}
+
+
+def _capa_due_at(severity: int, now=None) -> "timezone.datetime":
+    now = now or timezone.now()
+    return now + timedelta(hours=CAPA_DUE_HOURS.get(severity, 72))
+
+
+def raise_corrective_action(
+    *,
+    location,
+    actor,
+    title: str,
+    kind: str = CorrectiveActionKind.GENERAL,
+    severity: int = Priority.MEDIUM,
+    description: str = "",
+    shift=None,
+    source: str = CorrectiveActionSource.MANUAL,
+    source_obj=None,
+    assigned_to=None,
+    due_at=None,
+) -> CorrectiveAction:
+    """Open a corrective action.
+
+    When raised from a source record, at most one open action exists per source
+    (a repeatedly-escalating miss must not spawn duplicates); the existing open
+    one is returned instead. Managers are notified so it does not sit unseen.
+    """
+    if source_obj is not None and source not in (CorrectiveActionSource.MANUAL,):
+        existing = (
+            CorrectiveAction.objects.filter(
+                location=location,
+                source_type=source_obj.__class__.__name__,
+                source_id=str(source_obj.pk),
+                state__in=OPEN_CAPA_STATES,
+            )
+            .order_by("created_at")
+            .first()
+        )
+        if existing is not None:
+            return existing
+
+    with transaction.atomic():
+        capa = CorrectiveAction(
+            organization=location.organization,
+            location=location,
+            shift=shift,
+            kind=kind,
+            severity=severity,
+            title=title[:240],
+            description=description,
+            assigned_to=assigned_to,
+            raised_by=actor if getattr(actor, "is_authenticated", False) else None,
+            due_at=due_at or _capa_due_at(severity),
+        )
+        if source_obj is not None:
+            capa.link_source(source_obj, source)
+        else:
+            capa.source = source
+        try:
+            capa.save()
+        except IntegrityError:
+            # Lost a race to create the one-open-per-source row; return the winner.
+            return CorrectiveAction.objects.get(
+                location=location,
+                source_type=getattr(source_obj, "__class__", type(None)).__name__,
+                source_id=str(getattr(source_obj, "pk", "")),
+                state__in=OPEN_CAPA_STATES,
+            )
+        AuditEvent.record(
+            capa, AuditVerb.CAPA_RAISED, actor=actor,
+            meta={"kind": kind, "severity": severity, "source": source},
+        )
+        DomainEvent.record(capa, "CorrectiveActionRaised", actor=actor, payload={"severity": severity})
+        notify_managers(
+            location, NotificationVerb.ESCALATED, actor, capa,
+            f"Corrective action: {capa.title}",
+        )
+    return capa
+
+
+def _load_capa_for_write(capa: CorrectiveAction) -> CorrectiveAction:
+    return locked(CorrectiveAction.objects.filter(pk=capa.pk)).select_related("location").get()
+
+
+def assign_corrective_action(capa: CorrectiveAction, assignee, actor=None) -> CorrectiveAction:
+    with transaction.atomic():
+        capa = _load_capa_for_write(capa)
+        require_tier(actor, capa.location, CapabilityTier.MANAGER)
+        require_member(assignee, capa.location)
+        capa.assign(assignee, actor=actor)
+        capa.save()
+        notify_user(
+            capa.location, assignee, NotificationVerb.ASSIGNED, actor, capa,
+            f"Assigned to you: {capa.title}",
+        )
+    return capa
+
+
+def start_corrective_action(capa: CorrectiveAction, actor=None) -> CorrectiveAction:
+    with transaction.atomic():
+        capa = _load_capa_for_write(capa)
+        require_member(actor, capa.location)
+        capa.start(actor=actor)
+        capa.save()
+    return capa
+
+
+def resolve_corrective_action(
+    capa: CorrectiveAction, *, root_cause: str, notes: str = "", actor=None
+) -> CorrectiveAction:
+    with transaction.atomic():
+        capa = _load_capa_for_write(capa)
+        require_member(actor, capa.location)
+        capa.resolve(root_cause=root_cause, notes=notes, actor=actor)
+        capa.save()
+        notify_managers(
+            capa.location, NotificationVerb.ESCALATED, actor, capa,
+            f"Corrective action resolved, needs verification: {capa.title}",
+        )
+    return capa
+
+
+def verify_corrective_action(capa: CorrectiveAction, actor=None) -> CorrectiveAction:
+    with transaction.atomic():
+        capa = _load_capa_for_write(capa)
+        require_tier(actor, capa.location, CapabilityTier.MANAGER)
+        capa.verify(actor=actor)
+        capa.save()
+    return capa
+
+
+def cancel_corrective_action(capa: CorrectiveAction, *, reason: str, actor=None) -> CorrectiveAction:
+    with transaction.atomic():
+        capa = _load_capa_for_write(capa)
+        require_tier(actor, capa.location, CapabilityTier.MANAGER)
+        capa.cancel(reason=reason, actor=actor)
+        capa.save()
+    return capa
 
 
 # --- Service standards ------------------------------------------------------
@@ -592,6 +769,17 @@ def record_timing_check(
                 actor,
                 miss,
                 f"Standard missed: {standard.name} ({observed_seconds}s)",
+            )
+            raise_corrective_action(
+                location=shift.location,
+                actor=actor,
+                title=f"Standard missed: {standard.name}"[:240],
+                kind=CorrectiveActionKind.SERVICE,
+                severity=Priority.HIGH,
+                description=f"Observed {observed_seconds}s vs expected {check.expected_seconds}s. {note}".strip(),
+                shift=shift,
+                source=CorrectiveActionSource.STANDARD_MISS,
+                source_obj=miss,
             )
     return check
 
@@ -684,6 +872,23 @@ def notify_managers(location, verb: str, actor, obj, message: str) -> int:
     ]
     Notification.objects.bulk_create(notifications)
     return len(notifications)
+
+
+def notify_user(location, user, verb: str, actor, obj, message: str) -> int:
+    """Notify a single user, if they are an active member of the location."""
+    if user is None or not location.memberships.filter(user=user, is_active=True).exists():
+        return 0
+    Notification.objects.create(
+        organization=location.organization,
+        location=location,
+        recipient=user,
+        actor=actor if getattr(actor, "is_authenticated", False) else None,
+        verb=verb,
+        object_type=obj.__class__.__name__,
+        object_id=str(obj.pk),
+        message=message[:240],
+    )
+    return 1
 
 
 def mark_notifications_read(user, ids: Iterable[int] | None = None, location=None) -> int:
@@ -818,6 +1023,16 @@ def _escalation_targets(rule: EscalationRule, cutoff):
             )
             .annotate(eighty_sixed_at=models.Subquery(eighty_sixed_at))
             .filter(eighty_sixed_at__lt=cutoff)
+        )
+    if rule.target == EscalationTarget.OVERDUE_CORRECTIVE_ACTION:
+        # Escalate once due_at passed at least threshold_minutes ago -- the same
+        # shape as OVERDUE_TASK. A CAPA with a week to run is not overdue when
+        # raised; the threshold then delays the escalation past the due date.
+        return CorrectiveAction.objects.filter(
+            location=rule.location,
+            state__in=OPEN_CAPA_STATES,
+            severity__gte=rule.minimum_severity,
+            due_at__lt=cutoff,
         )
     return TaskInstance.objects.none()
 

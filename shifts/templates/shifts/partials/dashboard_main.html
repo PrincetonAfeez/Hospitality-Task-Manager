@@ -99,6 +99,45 @@
         </section>
       {% endif %}
 
+      {% if can_manage and corrective_actions %}
+        <section class="panel panel-alert">
+          <h2>Corrective actions</h2>
+          <p class="subtle">Open issues that need a fix, a root cause, and sign-off.</p>
+          <div class="compact-list">
+            {% for capa in corrective_actions %}
+              <div class="compact-row compact-row-stack">
+                <div>
+                  <strong>{{ capa.title }}</strong>
+                  <p class="subtle">
+                    {{ capa.get_kind_display }} · {{ capa.get_state_display }}
+                    {% if capa.due_at %} · due {{ capa.due_at|date:"M j, g:i A" }}{% endif %}
+                    {% if capa.is_overdue %} · <span class="warning-text">overdue</span>{% endif %}
+                  </p>
+                </div>
+                {% if capa.state == "open" or capa.state == "in_progress" %}
+                  <form method="post" action="{% url 'corrective_action_resolve' capa.id %}" class="evidence-form">
+                    {% csrf_token %}
+                    <input class="field" name="root_cause" required minlength="3" placeholder="Root cause">
+                    <input class="field" name="notes" placeholder="What was done (optional)">
+                    <button class="small">Resolve</button>
+                  </form>
+                {% elif capa.state == "resolved" %}
+                  <form method="post" action="{% url 'corrective_action_verify' capa.id %}">
+                    {% csrf_token %}<button class="small primary">Verify</button>
+                  </form>
+                {% endif %}
+              </div>
+            {% endfor %}
+          </div>
+          <form method="post" action="{% url 'corrective_action_create' shift.id %}" class="stack">
+            {% csrf_token %}
+            <div class="two">{{ corrective_action_form.kind }}{{ corrective_action_form.severity }}</div>
+            {{ corrective_action_form.title }}
+            <button>Raise corrective action</button>
+          </form>
+        </section>
+      {% endif %}
+
       <section class="panel">
         <h2>86 Board</h2>
         <form method="post" action="{% url 'update_86' shift.id %}" class="stack">

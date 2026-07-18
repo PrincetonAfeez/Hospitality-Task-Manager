@@ -6,7 +6,8 @@ Hospitality Task Manager built from `Hospitality Task Manager.md`: a Django + HT
 - Guarded shift and task transition methods with audit/domain/outbox side effects.
 - Transactional services shared by web, API, and Celery tasks.
 - Mobile-first HTMX dashboard for opening/running/closing work, station tasks, evidence, manager log, 86 board, incidents, and handoff.
-- DRF `/api/v1/` endpoints for locations, dashboards, tasks, task transitions, manager-log entries, notifications, CSV exports, and offline replay.
+- DRF `/api/v1/` endpoints for locations, dashboards, tasks, task transitions, manager-log entries, notifications, corrective actions, CSV exports, and offline replay.
+- **Corrective actions (CAPA):** incidents and standard misses auto-raise a tracked fix that is owned, due, resolved with a root cause, and independently verified (separation of duties). Overdue actions escalate. This closes the loop that left incidents and misses as terminal records.
 - Session and `Bearer` API-token authentication with per-token scopes.
 - Demo seed data for a realistic dinner service.
 

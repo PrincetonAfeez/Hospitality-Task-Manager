@@ -6,12 +6,20 @@ from django.utils import timezone
 
 from .business_time import business_date_for
 from .enums import (
+    OPEN_CAPA_STATES,
     AvailabilityState,
     ResolutionState,
     TERMINAL_SHIFT_STATES,
     TaskState,
 )
-from .models import EvidenceArtifact, ManagerLogEntry, OfflineReplayConflict, Shift, TaskInstance
+from .models import (
+    CorrectiveAction,
+    EvidenceArtifact,
+    ManagerLogEntry,
+    OfflineReplayConflict,
+    Shift,
+    TaskInstance,
+)
 from .policies import can_manage, station_ids_for
 
 #: States a manager may reopen from; mirrors TaskInstance.reopen's guard.
@@ -117,4 +125,14 @@ def dashboard_context(user, location, shift):
         "offline_conflicts": OfflineReplayConflict.objects.filter(
             location=location, resolved_at__isnull=True
         ).select_related("actor")[:10],
+        "corrective_actions": open_corrective_actions(location)[:10],
     }
+
+
+def open_corrective_actions(location):
+    """Corrective actions still needing work, most urgent first."""
+    return (
+        CorrectiveAction.objects.filter(location=location, state__in=OPEN_CAPA_STATES)
+        .select_related("assigned_to", "raised_by")
+        .order_by("-severity", "due_at")
+    )

@@ -234,6 +234,12 @@ class AuditVerb(models.TextChoices):
     SUPPORT_ACTION = "support.action", "Support action taken"
     OFFLINE_CONFLICT = "offline.conflict", "Offline replay conflict recorded"
     OFFLINE_CONFLICT_RESOLVED = "offline.conflict_resolved", "Offline replay conflict resolved"
+    CAPA_RAISED = "capa.raised", "Corrective action raised"
+    CAPA_ASSIGNED = "capa.assigned", "Corrective action assigned"
+    CAPA_STARTED = "capa.started", "Corrective action started"
+    CAPA_RESOLVED = "capa.resolved", "Corrective action resolved"
+    CAPA_VERIFIED = "capa.verified", "Corrective action verified"
+    CAPA_CANCELLED = "capa.cancelled", "Corrective action cancelled"
 
 
 class ConflictKind(models.TextChoices):
@@ -266,6 +272,49 @@ class EscalationTarget(models.TextChoices):
     OPEN_INCIDENT = "open_incident", "Open incident"
     UNVERIFIED_TASK = "unverified_task", "Task awaiting verification"
     EIGHTY_SIX_ITEM = "eighty_six_item", "86'd item"
+    OVERDUE_CORRECTIVE_ACTION = "overdue_corrective_action", "Overdue corrective action"
+
+
+class CorrectiveActionState(models.TextChoices):
+    """Lifecycle of a corrective action.
+
+    OPEN -> IN_PROGRESS -> RESOLVED -> VERIFIED, with CANCELLED as an exit from
+    any non-terminal state. Verification is a separate manager step so a
+    resolution is not self-attesting.
+    """
+
+    OPEN = "open", "Open"
+    IN_PROGRESS = "in_progress", "In progress"
+    RESOLVED = "resolved", "Resolved"
+    VERIFIED = "verified", "Verified"
+    CANCELLED = "cancelled", "Cancelled"
+
+
+#: States a corrective action is still being worked; scopes the overdue sweep
+#: and the open-items dashboard surface.
+OPEN_CAPA_STATES = (
+    CorrectiveActionState.OPEN,
+    CorrectiveActionState.IN_PROGRESS,
+    CorrectiveActionState.RESOLVED,
+)
+
+
+class CorrectiveActionKind(models.TextChoices):
+    FOOD_SAFETY = "food_safety", "Food safety"
+    CLEANLINESS = "cleanliness", "Cleanliness / sanitation"
+    EQUIPMENT = "equipment", "Equipment"
+    SAFETY = "safety", "Safety"
+    SERVICE = "service", "Service standard"
+    SECURITY = "security", "Security / cash"
+    GENERAL = "general", "General"
+
+
+class CorrectiveActionSource(models.TextChoices):
+    INCIDENT = "incident", "Incident"
+    STANDARD_MISS = "standard_miss", "Standard miss"
+    EVIDENCE = "evidence", "Out-of-range evidence"
+    TASK = "task", "Task"
+    MANUAL = "manual", "Raised manually"
 
 
 class IntegrationStatus(models.TextChoices):
@@ -303,3 +352,5 @@ class ApiScope(models.TextChoices):
     READ_LOCATIONS = "locations:read", "Read locations"
     READ_NOTIFICATIONS = "notifications:read", "Read notifications"
     WRITE_NOTIFICATIONS = "notifications:write", "Clear notifications"
+    READ_CORRECTIVE_ACTIONS = "corrective_actions:read", "Read corrective actions"
+    WRITE_CORRECTIVE_ACTIONS = "corrective_actions:write", "Manage corrective actions"
