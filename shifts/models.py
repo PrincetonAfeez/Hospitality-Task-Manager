@@ -1467,6 +1467,21 @@ class IntegrationConnection(TenantScoped):
     def __str__(self) -> str:
         return f"{self.provider} ({self.status})"
 
+    def clean(self) -> None:
+        super().clean()
+        # Fail fast at config time so an operator sees the error in the form,
+        # not as a silently failing dispatch. Delivery re-validates regardless,
+        # because objects.create() skips clean() and DNS can change.
+        if self.provider == "webhook" and (self.config or {}).get("url"):
+            from .webhooks import validate_webhook_url
+
+            try:
+                validate_webhook_url(self.config["url"])
+            except DomainError as exc:
+                # full_clean() only collects ValidationError; a DomainError would
+                # escape as a 500 in the admin instead of a field error.
+                raise ValidationError({"config": str(exc)}) from exc
+
 
 class ImportRun(TenantScoped):
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="import_runs")

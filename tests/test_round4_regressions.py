@@ -109,26 +109,21 @@ class WebhookDeliveryTests(TestCase):
         )
 
     def test_a_real_post_is_made(self):
+        # Patch the delivery seam (which also does the SSRF validation), so the
+        # test exercises the publisher without real DNS or sockets.
         captured = {}
 
-        class _Resp:
-            status = 200
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
+        def _fake_deliver(url, body, headers, timeout):
+            captured["url"] = url
+            captured["body"] = json.loads(body)
+            captured["headers"] = headers
+            return 200
 
-        def _fake_urlopen(request, timeout=None):
-            captured["url"] = request.full_url
-            captured["method"] = request.method
-            captured["body"] = json.loads(request.data)
-            captured["headers"] = dict(request.headers)
-            return _Resp()
-
-        with patch("shifts.services.urllib.request.urlopen", _fake_urlopen):
+        with patch("shifts.webhooks.deliver", _fake_deliver):
             delivered = publish_outbox_event(self.event)
 
         self.assertEqual(delivered, 1)
         self.assertEqual(captured["url"], "https://example.com/hook")
-        self.assertEqual(captured["method"], "POST")
         self.assertEqual(captured["body"]["type"], "TaskCompleted")
         self.assertEqual(captured["body"]["payload"], {"late": False})
 
@@ -137,29 +132,23 @@ class WebhookDeliveryTests(TestCase):
         self.integration.save()
         captured = {}
 
-        class _Resp:
-            status = 200
-            def __enter__(self): return self
-            def __exit__(self, *a): return False
+        def _fake_deliver(url, body, headers, timeout):
+            captured.update(headers)
+            return 200
 
-        def _fake_urlopen(request, timeout=None):
-            captured.update(dict(request.headers))
-            return _Resp()
-
-        with patch("shifts.services.urllib.request.urlopen", _fake_urlopen):
+        with patch("shifts.webhooks.deliver", _fake_deliver):
             publish_outbox_event(self.event)
-        signature = captured.get("X-shiftos-signature", "")
+        signature = captured.get("X-ShiftOS-Signature", "")
         self.assertIn("t=", signature)
         self.assertIn("v1=", signature)
 
     def test_a_rejecting_subscriber_makes_the_event_retry(self):
         """A non-2xx used to be invisible; the event was marked delivered."""
-        import urllib.error
 
-        def _boom(request, timeout=None):
-            raise urllib.error.HTTPError(request.full_url, 500, "nope", {}, None)
+        def _reject(url, body, headers, timeout):
+            return 500
 
-        with patch("shifts.services.urllib.request.urlopen", _boom):
+        with patch("shifts.webhooks.deliver", _reject):
             result = drain_outbox()
 
         self.event.refresh_from_db()
@@ -171,12 +160,25 @@ class WebhookDeliveryTests(TestCase):
     def test_an_unreachable_subscriber_raises_rather_than_reporting_success(self):
         import urllib.error
 
-        def _boom(request, timeout=None):
+        def _boom(url, body, headers, timeout):
             raise urllib.error.URLError("connection refused")
 
-        with patch("shifts.services.urllib.request.urlopen", _boom):
+        with patch("shifts.webhooks.deliver", _boom):
             with self.assertRaises(WebhookDeliveryError):
                 publish_outbox_event(self.event)
+
+    def test_an_internal_target_is_rejected_before_the_network(self):
+        """SSRF: a webhook aimed at an internal address must never be sent.
+
+        deliver is deliberately NOT patched: the real validator must refuse the
+        metadata endpoint. drain_outbox records it as a failure to retry.
+        """
+        self.integration.config = {"url": "http://169.254.169.254/latest/meta-data/"}
+        self.integration.save()
+        result = drain_outbox()
+        self.assertEqual(result["failed"], 1)
+        self.event.refresh_from_db()
+        self.assertIn("non-public", self.event.last_error)
 
     def test_an_integration_with_no_url_is_a_failure_not_a_success(self):
         self.integration.config = {}

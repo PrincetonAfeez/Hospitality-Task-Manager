@@ -397,19 +397,10 @@ class OutboxDrainTests(TestCase):
         OutboxEvent.objects.all().delete()
 
     def _accepting_subscriber(self):
-        """Stand in for a receiver that 200s. The transport really does POST now."""
+        """Stand in for a receiver that 200s. Patches the guarded delivery seam."""
         from unittest.mock import patch
 
-        class _Resp:
-            status = 200
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-        return patch("shifts.services.urllib.request.urlopen", lambda req, timeout=None: _Resp())
+        return patch("shifts.webhooks.deliver", lambda url, body, headers, timeout: 200)
 
     def test_pending_events_are_published(self):
         from shifts.enums import IntegrationStatus

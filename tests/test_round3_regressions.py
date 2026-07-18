@@ -488,16 +488,7 @@ class OutboxDeliverySemanticsTests(TestCase):
         )
         OutboxEvent.objects.create(organization=self.t.org, event_type="X", payload={})
 
-        class _Resp:
-            status = 200
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-        with patch("shifts.services.urllib.request.urlopen", lambda req, timeout=None: _Resp()):
+        with patch("shifts.webhooks.deliver", lambda url, body, headers, timeout: 200):
             result = drain_outbox()
         self.assertEqual(result["sent"], 1)
         self.assertEqual(OutboxEvent.objects.get().state, OutboxState.SENT)

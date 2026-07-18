@@ -13,7 +13,6 @@ import json
 import logging
 import tempfile
 import urllib.error
-import urllib.request
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Iterable
@@ -23,6 +22,7 @@ from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Prefetch, Q
 from django.utils import timezone
+from django.utils.dateparse import parse_date, parse_datetime
 from django.utils.text import slugify
 
 from .business_time import business_date_for
@@ -49,6 +49,7 @@ from .enums import (
     ShiftState,
     TaskState,
 )
+from . import webhooks
 from .evidence import validate_evidence
 from django.db import models
 
@@ -945,17 +946,26 @@ def publish_outbox_event(event: OutboxEvent, timeout: float | None = None) -> in
         if secret:
             headers["X-ShiftOS-Signature"] = _sign_webhook(secret, timestamp, body)
 
-        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as response:
-                if 200 <= response.status < 300:
-                    delivered += 1
-                else:
-                    failures.append(f"{url}: HTTP {response.status}")
+            # webhooks.deliver validates the URL against SSRF (scheme, private
+            # ranges, redirects) before it ever touches the network.
+            status = webhooks.deliver(url, body, headers, timeout)
+        except DomainError as exc:
+            # An internal/invalid target: never going to succeed, but recorded
+            # as a failure so the operator sees it rather than a silent drop.
+            failures.append(f"{url}: rejected ({exc})")
+            continue
         except urllib.error.HTTPError as exc:
             failures.append(f"{url}: HTTP {exc.code}")
+            continue
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             failures.append(f"{url}: {exc}")
+            continue
+
+        if 200 <= status < 300:
+            delivered += 1
+        else:
+            failures.append(f"{url}: HTTP {status}")
 
     if failures:
         raise WebhookDeliveryError("; ".join(failures))
@@ -1246,6 +1256,25 @@ EXPORT_COLUMNS = {
 }
 
 
+def _normalize_export_params(params: dict | None) -> dict:
+    """Validate params at request time, not inside the worker.
+
+    An unparseable `since` used to reach the ORM and raise ValidationError deep
+    in generate_export -- so through the API a manager got a run that failed
+    asynchronously with a cryptic error, and build_export burned its retries on
+    input that would never parse. Reject it synchronously instead.
+    """
+    params = dict(params or {})
+    since = params.get("since")
+    if since not in (None, ""):
+        if not (parse_datetime(str(since)) or parse_date(str(since))):
+            raise DomainError(
+                f"Invalid 'since' value: {since!r}. Use ISO 8601 "
+                "(YYYY-MM-DD or a full timestamp)."
+            )
+    return params
+
+
 def request_export(*, location, actor, kind: str, params: dict | None = None) -> ExportRun:
     """Queue an export and return immediately.
 
@@ -1256,11 +1285,12 @@ def request_export(*, location, actor, kind: str, params: dict | None = None) ->
     require_tier(actor, location, CapabilityTier.MANAGER)
     if kind not in ExportKind.values:
         raise DomainError(f"Unknown export kind: {kind!r}.")
+    params = _normalize_export_params(params)
     run = ExportRun.objects.create(
         organization=location.organization,
         location=location,
         kind=kind,
-        params=params or {},
+        params=params,
         status=RunState.PENDING,
         created_by=actor,
     )
@@ -1279,11 +1309,12 @@ def run_export(*, location, actor, kind: str, params: dict | None = None) -> Exp
     require_tier(actor, location, CapabilityTier.MANAGER)
     if kind not in ExportKind.values:
         raise DomainError(f"Unknown export kind: {kind!r}.")
+    params = _normalize_export_params(params)
     run = ExportRun.objects.create(
         organization=location.organization,
         location=location,
         kind=kind,
-        params=params or {},
+        params=params,
         status=RunState.PENDING,
         created_by=actor,
     )

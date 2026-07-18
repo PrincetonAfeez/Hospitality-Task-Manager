@@ -115,6 +115,14 @@ Two CI choices are deliberate, and both exist because a green suite lied:
 - **Offline replay is scope-gated like the online path.** It performs the same writes, so
   it carries the same `required_scope_map`. Anything `/tasks/<id>/<action>/` refuses,
   `/api/v1/offline/replay/` must refuse too — there is a parity test for this.
+- **Webhook delivery is SSRF-guarded.** The destination is tenant config posted to
+  server-side, so `shifts.webhooks.validate_webhook_url` runs at delivery time (the
+  authoritative check, because `objects.create()` skips `clean()`): http(s) only, no
+  embedded credentials, and the host must not resolve to a private/loopback/link-local/
+  reserved address. The opener refuses redirects (a public URL that 302s to an internal
+  one is the classic bypass). Residual risk: a webhook domain the attacker controls could
+  DNS-rebind between check and connect — closing that fully needs socket-level IP pinning,
+  noted in `webhooks.py`.
 
 ## Scope Notes
 
