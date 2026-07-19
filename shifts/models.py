@@ -231,8 +231,34 @@ class TenantScoped(TimeStamped):
             self._tenancy_fully_loaded = True
 
 
+class Region(TenantScoped):
+    """A district: a grouping of locations within one organization.
+
+    The tier between Organization and Location that multi-unit operators need.
+    A regional/area manager holds a membership at this level and inherits their
+    tier at every location in the region, without a per-location row each.
+    """
+
+    name = models.CharField(max_length=160)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["organization", "name"], name="uniq_region_name_per_org"
+            )
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+
 class Location(TenantScoped):
     name = models.CharField(max_length=200)
+    region = models.ForeignKey(
+        Region, on_delete=models.SET_NULL, null=True, blank=True, related_name="locations"
+    )
     timezone = models.CharField(max_length=64, default="America/Los_Angeles")
     business_day_cutoff = models.TimeField(default=time(4, 0))
     address = models.CharField(max_length=300, blank=True)
@@ -247,6 +273,15 @@ class Location(TenantScoped):
 
     def __str__(self) -> str:
         return self.name
+
+    def clean(self) -> None:
+        super().clean()
+        # A region must belong to the same organization as the location it
+        # groups, or a district could span tenants.
+        if self.region_id and self.region.organization_id != self.organization_id:
+            raise ValidationError(
+                {"region": "Region belongs to a different organization."}
+            )
 
 
 class Station(TenantScoped):
@@ -286,6 +321,55 @@ class Membership(TenantScoped):
 
     def __str__(self) -> str:
         return f"{self.user} @ {self.location}"
+
+
+class RegionMembership(TimeStamped):
+    """A capability tier held across every location in a region.
+
+    Additive to Membership, not a replacement: the per-location model and its
+    station scoping are untouched. Effective access at a location is the highest
+    tier granted by any source (direct, region, or organization).
+    """
+
+    user = models.ForeignKey(USER_MODEL, on_delete=models.CASCADE, related_name="region_memberships")
+    region = models.ForeignKey(Region, on_delete=models.CASCADE, related_name="region_memberships")
+    capability_tier = models.PositiveSmallIntegerField(
+        choices=CapabilityTier.choices, default=CapabilityTier.MANAGER
+    )
+    title = models.CharField(max_length=120, blank=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["user", "region"], name="uniq_region_membership")
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.user} @ region {self.region}"
+
+
+class OrganizationMembership(TimeStamped):
+    """A capability tier held across every location in an organization."""
+
+    user = models.ForeignKey(
+        USER_MODEL, on_delete=models.CASCADE, related_name="organization_memberships"
+    )
+    organization = models.ForeignKey(
+        Organization, on_delete=models.CASCADE, related_name="organization_memberships"
+    )
+    capability_tier = models.PositiveSmallIntegerField(
+        choices=CapabilityTier.choices, default=CapabilityTier.OWNER
+    )
+    title = models.CharField(max_length=120, blank=True)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["user", "organization"], name="uniq_org_membership")
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.user} @ org {self.organization}"
 
 
 class ShiftTemplate(TenantScoped):

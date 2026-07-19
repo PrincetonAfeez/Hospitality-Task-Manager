@@ -285,5 +285,23 @@ for model in [
     models.TemplateItem,
     models.ChecklistLibrary,
     models.LibraryTemplateVersion,
+    models.Region,
+    models.OrganizationMembership,
 ]:
     admin.site.register(model, OrganizationScopedAdmin)
+
+
+@admin.register(models.RegionMembership)
+class RegionMembershipAdmin(TenantRelationScopingMixin, admin.ModelAdmin):
+    """Scoped through the region's organization -- it has no direct org field."""
+
+    list_display = ("user", "region", "capability_tier", "is_active")
+    list_filter = ("is_active", "capability_tier")
+    raw_id_fields = ("user",)
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        allowed = _owned_organization_ids(request)
+        if allowed is None:
+            return qs
+        return qs.filter(region__organization_id__in=allowed)
