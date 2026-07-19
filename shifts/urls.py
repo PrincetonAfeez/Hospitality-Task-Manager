@@ -38,6 +38,11 @@ urlpatterns = [
         name="corrective_action_verify",
     ),
     path("locations/<int:location_id>/scorecard/", views.scorecard, name="scorecard"),
+    path(
+        "locations/<int:location_id>/compliance.pdf",
+        views.compliance_report_pdf,
+        name="compliance_report_pdf",
+    ),
     path("governance/", views.governance, name="governance"),
     path("rollouts/launch/", views.rollout_launch, name="rollout_launch"),
     path("rollouts/<int:rollout_id>/", views.rollout_detail, name="rollout_detail"),

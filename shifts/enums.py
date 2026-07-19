@@ -358,6 +358,7 @@ class ExportKind(models.TextChoices):
     TEMPERATURE_LOG = "temperature_log", "Temperature log"
     SHIFT_SUMMARY = "shift_summary", "Shift summary"
     INCIDENT_REPORT = "incident_report", "Incident report"
+    COMPLIANCE_REPORT = "compliance_report", "Compliance report (PDF)"
 
 
 class DispatchChannel(models.TextChoices):

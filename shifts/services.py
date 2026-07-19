@@ -1568,11 +1568,19 @@ def run_export(*, location, actor, kind: str, params: dict | None = None) -> Exp
 
 
 def generate_export(run: ExportRun) -> ExportRun:
-    """Render an already-recorded export run to its artifact."""
+    """Render an already-recorded export run to its artifact.
+
+    Most kinds are streamed CSV; the compliance report is a formatted PDF. Both
+    land in the same ExportRun artifact/download/retention pipeline.
+    """
     run.status = RunState.RUNNING
     run.save(update_fields=["status", "updated_at"])
     try:
-        handle, row_count = _render_export(run.location, run.kind, run.params or {})
+        if run.kind == ExportKind.COMPLIANCE_REPORT:
+            handle, row_count, extension = _render_compliance_report(run)
+        else:
+            handle, row_count = _render_export(run.location, run.kind, run.params or {})
+            extension = "csv"
     except Exception as exc:  # noqa: BLE001
         run.status = RunState.FAILED
         run.error = str(exc)[:2000]
@@ -1582,7 +1590,7 @@ def generate_export(run: ExportRun) -> ExportRun:
 
     from django.core.files import File
 
-    filename = f"{run.kind}_{run.location_id}_{timezone.now():%Y%m%d%H%M%S}.csv"
+    filename = f"{run.kind}_{run.location_id}_{timezone.now():%Y%m%d%H%M%S}.{extension}"
     try:
         run.artifact.save(filename, File(handle), save=False)
     finally:
@@ -1597,6 +1605,41 @@ def generate_export(run: ExportRun) -> ExportRun:
         run, AuditVerb.EXPORT_RUN, actor=run.created_by, meta={"kind": run.kind, "rows": row_count}
     )
     return run
+
+
+def compliance_window(params: dict, now=None):
+    """Resolve the reporting window for a compliance report from export params.
+
+    Accepts `days` (default 30) or an explicit `since`/`until`.
+    """
+    from .analytics import Window
+
+    now = now or timezone.now()
+    params = params or {}
+    since = params.get("since")
+    until = params.get("until")
+    if since or until:
+        start = parse_datetime(str(since)) if since else None
+        end = parse_datetime(str(until)) if until else now
+        if (since and start is None) or (until and end is None):
+            raise DomainError("since/until must be ISO 8601 timestamps.")
+        if start is None:
+            start = end - timedelta(days=30)
+        return Window(start=start, end=end)
+    try:
+        days = max(1, min(int(params.get("days", 30)), 366))
+    except (TypeError, ValueError) as exc:
+        raise DomainError("days must be an integer.") from exc
+    return Window.trailing(days=days, now=now)
+
+
+def _render_compliance_report(run: ExportRun):
+    """Build the compliance PDF for a run. Returns (file, row_count, extension)."""
+    from .reports import build_compliance_pdf, compliance_report_count
+
+    window = compliance_window(run.params or {})
+    pdf_bytes = build_compliance_pdf(run.location, window=window)
+    return io.BytesIO(pdf_bytes), compliance_report_count(run.location, window), "pdf"
 
 
 def _render_export(location, kind: str, params: dict):

@@ -12,6 +12,7 @@
       <a class="button {% if days == 7 %}primary{% endif %}" href="?days=7">7d</a>
       <a class="button {% if days == 30 %}primary{% endif %}" href="?days=30">30d</a>
       <a class="button {% if days == 90 %}primary{% endif %}" href="?days=90">90d</a>
+      <a class="button" href="{% url 'compliance_report_pdf' location.id %}?days={{ days }}">Download PDF</a>
     </div>
   </div>
 

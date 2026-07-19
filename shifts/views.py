@@ -8,6 +8,7 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.http import Http404, HttpRequest, HttpResponse
+from django.utils import timezone
 from django.shortcuts import get_object_or_404, redirect, render
 from django.templatetags.static import static
 from django.views.decorators.http import require_POST
@@ -521,6 +522,30 @@ def rollout_detail(request: HttpRequest, rollout_id: int) -> HttpResponse:
         pk=rollout_id,
     )
     return render(request, "shifts/rollout_detail.html", {"rollout": rollout})
+
+
+@login_required
+@_guard_domain_errors
+def compliance_report_pdf(request: HttpRequest, location_id: int) -> HttpResponse:
+    """Build and stream a location's compliance report PDF inline.
+
+    A single-location report is small and bounded, so the web path renders it
+    on the spot for an instant download. The async ExportRun path
+    (kind=compliance_report) exists for programmatic/bulk use.
+    """
+    from .reports import build_compliance_pdf
+
+    location = get_object_or_404(accessible_locations(request.user), pk=location_id)
+    require_tier(request.user, location, CapabilityTier.MANAGER)
+    try:
+        days = max(1, min(int(request.GET.get("days", 30)), 366))
+    except ValueError:
+        days = 30
+    pdf = build_compliance_pdf(location, window=Window.trailing(days=days))
+    response = HttpResponse(pdf, content_type="application/pdf")
+    stamp = timezone.now().strftime("%Y%m%d")
+    response["Content-Disposition"] = f'attachment; filename="compliance_{location.pk}_{stamp}.pdf"'
+    return response
 
 
 @login_required
