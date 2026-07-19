@@ -106,6 +106,31 @@ class WebhookDeliveryError(Exception):
     """A subscriber did not accept an outbox event; drain_outbox will retry."""
 
 
+def enqueue_on_commit(task, *args, **kwargs) -> None:
+    """Schedule a Celery task after commit without coupling the request to the
+    broker.
+
+    ``apply_async(retry=False)`` fails fast if the broker is unreachable rather
+    than blocking the web worker through a long reconnect loop, and the failure
+    is logged and swallowed -- the source row stays in its PENDING state for
+    ``reconcile_pending_jobs`` to pick up later. In eager mode (tests) the task
+    runs inline. This is what keeps a broker outage from stalling or 500-ing an
+    export/rollout/handoff request.
+    """
+
+    def _fire():
+        try:
+            task.apply_async(args=args, kwargs=kwargs, retry=False)
+        except Exception:  # noqa: BLE001 - a broker outage must not fail the request
+            logger.warning(
+                "Deferred enqueue of %s failed; left for reconcile sweep.",
+                getattr(task, "name", task),
+                exc_info=True,
+            )
+
+    transaction.on_commit(_fire)
+
+
 def locked(queryset):
     """Apply row locking where the database actually supports it.
 
@@ -852,7 +877,7 @@ def queue_handoff_dispatch(
     if created:
         from .tasks import dispatch_handoff
 
-        transaction.on_commit(lambda: dispatch_handoff.delay(dispatch.pk))
+        enqueue_on_commit(dispatch_handoff, dispatch.pk)
     return dispatch
 
 
@@ -1517,7 +1542,7 @@ def request_export(*, location, actor, kind: str, params: dict | None = None) ->
     )
     from .tasks import build_export
 
-    transaction.on_commit(lambda: build_export.delay(run.pk))
+    enqueue_on_commit(build_export, run.pk)
     return run
 
 
@@ -1839,7 +1864,7 @@ def request_template_rollout(*, actor, source_version, scope: str, region=None) 
         )
     from .tasks import run_template_rollout
 
-    transaction.on_commit(lambda: run_template_rollout.delay(rollout.pk))
+    enqueue_on_commit(run_template_rollout, rollout.pk)
     return rollout
 
 

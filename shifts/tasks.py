@@ -55,6 +55,55 @@ def sweep_escalations():
     return {"fired": sweep_escalations_service()}
 
 
+@shared_task
+def reconcile_pending_jobs(stale_seconds: int = 120):
+    """Re-run background jobs whose at-commit enqueue never reached the broker.
+
+    enqueue_on_commit fails fast and leaves the row PENDING if the broker was
+    down; this sweep (itself a task, so it only runs when a worker and broker
+    are up) picks up anything still PENDING past a grace period and runs it
+    inline. Each is guarded so one bad row does not stop the rest.
+    """
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from .enums import RolloutState, RunState
+    from .models import ExportRun, HandoffDispatch, TemplateRollout
+    from .services import execute_rollout, generate_export
+
+    cutoff = timezone.now() - timedelta(seconds=stale_seconds)
+    counts = {"exports": 0, "rollouts": 0, "dispatches": 0}
+
+    for run in ExportRun.objects.filter(status=RunState.PENDING, created_at__lt=cutoff):
+        try:
+            generate_export(run)
+            counts["exports"] += 1
+        except Exception:  # noqa: BLE001
+            logger.exception("reconcile: export %s failed", run.pk)
+
+    for rollout in TemplateRollout.objects.filter(state=RolloutState.PENDING, created_at__lt=cutoff):
+        try:
+            execute_rollout(rollout)
+            counts["rollouts"] += 1
+        except Exception:  # noqa: BLE001
+            logger.exception("reconcile: rollout %s failed", rollout.pk)
+
+    stranded = HandoffDispatch.objects.filter(
+        status=RunState.PENDING, dispatched_at__isnull=True, created_at__lt=cutoff
+    )
+    for dispatch in stranded:
+        try:
+            # .apply(throw=False) runs the bind=True task inline and captures any
+            # retry/exception rather than raising into the sweep.
+            dispatch_handoff.apply(args=[dispatch.pk], throw=False)
+            counts["dispatches"] += 1
+        except Exception:  # noqa: BLE001
+            logger.exception("reconcile: dispatch %s failed", dispatch.pk)
+
+    return counts
+
+
 @shared_task(bind=True, max_retries=2)
 def run_template_rollout(self, rollout_id: int):
     """Apply a queued template rollout across its target locations."""

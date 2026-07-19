@@ -240,6 +240,10 @@ CELERY_RESULT_BACKEND = env("CELERY_RESULT_BACKEND", default=CELERY_BROKER_URL)
 CELERY_TASK_ALWAYS_EAGER = env("CELERY_TASK_ALWAYS_EAGER")
 CELERY_TASK_ACKS_LATE = True
 CELERY_TASK_REJECT_ON_WORKER_LOST = True
+# Bound a single connect attempt so a producer (enqueue_on_commit, retry=False)
+# fails in seconds if the broker is down rather than hanging the web request
+# through a 20-retry reconnect loop.
+CELERY_BROKER_TRANSPORT_OPTIONS = {"socket_connect_timeout": 3, "socket_timeout": 3}
 CELERY_BEAT_SCHEDULE = {
     "sweep-overdue": {"task": "shifts.tasks.sweep_overdue", "schedule": 300.0},
     "materialize-upcoming": {"task": "shifts.tasks.materialize_upcoming", "schedule": 900.0},
@@ -247,6 +251,9 @@ CELERY_BEAT_SCHEDULE = {
     "drain-outbox": {"task": "shifts.tasks.drain_outbox", "schedule": 30.0},
     "sweep-escalations": {"task": "shifts.tasks.sweep_escalations", "schedule": 120.0},
     "apply-retention": {"task": "shifts.tasks.apply_retention_policies", "schedule": 60 * 60 * 24.0},
+    # Catches exports/rollouts/dispatches whose at-commit enqueue failed (broker
+    # briefly down); they sit PENDING and this re-runs them inline.
+    "reconcile-pending-jobs": {"task": "shifts.tasks.reconcile_pending_jobs", "schedule": 120.0},
 }
 
 LOGGING = {
