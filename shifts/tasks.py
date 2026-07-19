@@ -55,6 +55,24 @@ def sweep_escalations():
     return {"fired": sweep_escalations_service()}
 
 
+@shared_task(bind=True, max_retries=2)
+def run_template_rollout(self, rollout_id: int):
+    """Apply a queued template rollout across its target locations."""
+    from .models import TemplateRollout
+    from .services import execute_rollout
+
+    rollout = TemplateRollout.objects.select_related("source_version").filter(pk=rollout_id).first()
+    if rollout is None:
+        return {"missing": rollout_id}
+    execute_rollout(rollout)
+    return {
+        "rollout": rollout_id,
+        "applied": rollout.applied,
+        "diverged": rollout.diverged,
+        "failed": rollout.failed,
+    }
+
+
 @shared_task(bind=True, max_retries=3)
 def build_export(self, export_run_id: int):
     """Render a queued export off the request path."""

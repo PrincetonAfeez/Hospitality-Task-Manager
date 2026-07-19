@@ -275,6 +275,7 @@ for model in [
     models.ImportRun,
     models.ExportRun,
     models.TemplateImport,
+    models.TemplateRolloutTarget,
     models.DataRetentionPolicy,
     models.OfflineReplayConflict,
 ]:
@@ -287,6 +288,7 @@ for model in [
     models.LibraryTemplateVersion,
     models.Region,
     models.OrganizationMembership,
+    models.TemplateRollout,
 ]:
     admin.site.register(model, OrganizationScopedAdmin)
 

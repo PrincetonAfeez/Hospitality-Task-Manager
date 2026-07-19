@@ -23,14 +23,18 @@ from .forms import (
     ReasonForm,
     ShiftActionForm,
 )
+from .enums import RolloutScope
 from .models import (
     CorrectiveAction,
     DomainError,
+    LibraryTemplateVersion,
     Location,
     ManagerLogEntry,
     OfflineReplayConflict,
+    Region,
     Shift,
     TaskInstance,
+    TemplateRollout,
 )
 from .policies import (
     InsufficientTier,
@@ -52,6 +56,7 @@ from .services import (
     raise_corrective_action,
     reject_task_evidence,
     reopen_task,
+    request_template_rollout,
     resolve_corrective_action,
     resolve_log_entry,
     resolve_offline_conflict,
@@ -455,6 +460,67 @@ def corrective_action_verify(request: HttpRequest, capa_id: int) -> HttpResponse
     verify_corrective_action(capa, actor=request.user)
     messages.success(request, "Corrective action verified.")
     return redirect("shift_dashboard_location", location_id=capa.location_id)
+
+
+@login_required
+@_guard_domain_errors
+def governance(request: HttpRequest) -> HttpResponse:
+    """Template rollout governance: library versions the viewer can publish, and
+    recent rollouts. Org-level, so it spans the viewer's accessible orgs."""
+    org_ids = list(
+        accessible_locations(request.user).values_list("organization_id", flat=True).distinct()
+    )
+    versions = (
+        LibraryTemplateVersion.objects.filter(library__organization_id__in=org_ids)
+        .select_related("library")
+        .order_by("library__name", "-version")
+    )
+    rollouts = (
+        TemplateRollout.objects.filter(organization_id__in=org_ids)
+        .select_related("source_version", "region", "initiated_by")
+        .order_by("-created_at")[:20]
+    )
+    regions = Region.objects.filter(organization_id__in=org_ids, is_active=True).order_by("name")
+    return render(
+        request,
+        "shifts/governance.html",
+        {"versions": versions, "rollouts": rollouts, "regions": regions, "scopes": RolloutScope},
+    )
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def rollout_launch(request: HttpRequest) -> HttpResponse:
+    org_ids = accessible_locations(request.user).values_list("organization_id", flat=True)
+    version = get_object_or_404(
+        LibraryTemplateVersion.objects.filter(library__organization_id__in=org_ids),
+        pk=request.POST.get("source_version"),
+    )
+    scope = request.POST.get("scope")
+    region = None
+    if scope == RolloutScope.REGION:
+        region = get_object_or_404(
+            Region.objects.filter(organization_id__in=org_ids), pk=request.POST.get("region")
+        )
+    rollout = request_template_rollout(
+        actor=request.user, source_version=version, scope=scope, region=region
+    )
+    messages.success(request, "Rollout launched.")
+    return redirect("rollout_detail", rollout_id=rollout.pk)
+
+
+@login_required
+@_guard_domain_errors
+def rollout_detail(request: HttpRequest, rollout_id: int) -> HttpResponse:
+    org_ids = accessible_locations(request.user).values_list("organization_id", flat=True)
+    rollout = get_object_or_404(
+        TemplateRollout.objects.filter(organization_id__in=org_ids)
+        .select_related("source_version", "region", "initiated_by")
+        .prefetch_related("targets__location"),
+        pk=rollout_id,
+    )
+    return render(request, "shifts/rollout_detail.html", {"rollout": rollout})
 
 
 @login_required

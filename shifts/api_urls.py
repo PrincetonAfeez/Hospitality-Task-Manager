@@ -10,6 +10,7 @@ from .api import (
     NotificationViewSet,
     OfflineReplayView,
     TaskViewSet,
+    TemplateRolloutViewSet,
 )
 
 router = DefaultRouter()
@@ -20,6 +21,7 @@ router.register("manager-log", ManagerLogViewSet, basename="api-manager-log")
 router.register("notifications", NotificationViewSet, basename="api-notifications")
 router.register("exports", ExportViewSet, basename="api-exports")
 router.register("corrective-actions", CorrectiveActionViewSet, basename="api-corrective-actions")
+router.register("rollouts", TemplateRolloutViewSet, basename="api-rollouts")
 
 urlpatterns = router.urls + [
     path("offline/replay/", OfflineReplayView.as_view(), name="api-offline-replay"),

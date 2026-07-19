@@ -41,6 +41,9 @@ from .enums import (
     Priority,
     RecoveryActionKind,
     ResolutionState,
+    RolloutScope,
+    RolloutState,
+    RolloutTargetState,
     RunState,
     ShiftKind,
     ShiftState,
@@ -1812,6 +1815,83 @@ class TemplateImport(TenantScoped):
 
     def __str__(self) -> str:
         return f"{self.source_version} -> {self.location}"
+
+
+class TemplateRollout(TenantScoped):
+    """One library version pushed across many locations, with per-site tracking.
+
+    ``import_library_template`` applies a version to a single location; a rollout
+    is that fanned across a whole region or organization, so an above-store
+    leader can publish v3 to 40 sites and see which adopted it and which have
+    diverged (local edits the import preserved rather than overwrote).
+    """
+
+    source_version = models.ForeignKey(
+        LibraryTemplateVersion, on_delete=models.PROTECT, related_name="rollouts"
+    )
+    scope = models.CharField(max_length=20, choices=RolloutScope.choices)
+    region = models.ForeignKey(
+        Region, on_delete=models.SET_NULL, null=True, blank=True, related_name="rollouts"
+    )
+    state = models.CharField(
+        max_length=20, choices=RolloutState.choices, default=RolloutState.PENDING
+    )
+    initiated_by = models.ForeignKey(USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
+    total = models.PositiveIntegerField(default=0)
+    applied = models.PositiveIntegerField(default=0)
+    diverged = models.PositiveIntegerField(default=0)
+    failed = models.PositiveIntegerField(default=0)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["organization", "state", "-created_at"])]
+
+    def __str__(self) -> str:
+        return f"Rollout of {self.source_version} ({self.get_scope_display()})"
+
+    def recount(self) -> None:
+        """Recompute counts and the terminal state from the target rows."""
+        targets = self.targets.all()
+        self.total = targets.count()
+        self.applied = targets.filter(state=RolloutTargetState.APPLIED).count()
+        self.diverged = targets.filter(state=RolloutTargetState.DIVERGED).count()
+        self.failed = targets.filter(state=RolloutTargetState.FAILED).count()
+        done = self.applied + self.diverged
+        if self.failed and not done:
+            self.state = RolloutState.FAILED
+        elif self.failed:
+            self.state = RolloutState.PARTIAL
+        else:
+            self.state = RolloutState.COMPLETED
+
+
+class TemplateRolloutTarget(TenantScoped):
+    location = models.ForeignKey(
+        Location, on_delete=models.CASCADE, related_name="rollout_targets"
+    )
+    rollout = models.ForeignKey(TemplateRollout, on_delete=models.CASCADE, related_name="targets")
+    state = models.CharField(
+        max_length=20, choices=RolloutTargetState.choices, default=RolloutTargetState.PENDING
+    )
+    template_import = models.ForeignKey(
+        TemplateImport, on_delete=models.SET_NULL, null=True, blank=True
+    )
+    diverged_items = models.JSONField(default=list, blank=True)
+    detail = models.TextField(blank=True)
+    applied_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["location__name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["rollout", "location"], name="uniq_rollout_target_location"
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.location} · {self.get_state_display()}"
 
 
 class SupportAction(TenantScoped):

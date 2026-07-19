@@ -47,6 +47,9 @@ from .enums import (
     OutboxState,
     Priority,
     ResolutionState,
+    RolloutScope,
+    RolloutState,
+    RolloutTargetState,
     RunState,
     SHIFT_TRANSITIONS,
     ShiftState,
@@ -77,6 +80,7 @@ from .models import (
     Incident,
     IntegrationConnection,
     LibraryTemplateVersion,
+    Location,
     ManagerLogEntry,
     Notification,
     OfflineReplayConflict,
@@ -89,6 +93,8 @@ from .models import (
     TaskInstance,
     TemplateImport,
     TemplateItem,
+    TemplateRollout,
+    TemplateRolloutTarget,
     TimingCheck,
 )
 from .policies import can_see_task, require_member, require_tier
@@ -1773,7 +1779,115 @@ def import_library_template(*, location, actor, source_version: LibraryTemplateV
                 "adopted": adopted_items,
             },
         )
+    # Transient (not a DB column): lets a caller such as a rollout report which
+    # items were left alone without re-reading the audit meta.
+    record._diverged_items = diverged_items
     return record
+
+
+# --- Template rollout governance --------------------------------------------
+
+
+def _rollout_target_locations(source_version, scope: str, region=None):
+    org = source_version.library.organization
+    qs = Location.objects.filter(organization=org, is_active=True)
+    if scope == RolloutScope.REGION:
+        if region is None:
+            raise DomainError("A region is required for a region-scoped rollout.")
+        if region.organization_id != org.id:
+            raise DomainError("Region belongs to a different organization.")
+        qs = qs.filter(region=region)
+    return qs.order_by("name")
+
+
+def request_template_rollout(*, actor, source_version, scope: str, region=None) -> "TemplateRollout":
+    """Queue a rollout of one library version across a region or organization.
+
+    Authorisation is by target: the actor must hold MANAGER or above at *every*
+    location the rollout would touch. That naturally scopes it -- an org owner
+    clears the whole org, an area manager clears only their region, and a store
+    manager cannot roll anything out beyond their one site.
+    """
+    if scope not in RolloutScope.values:
+        raise DomainError(f"Unknown rollout scope: {scope!r}.")
+    targets = list(_rollout_target_locations(source_version, scope, region))
+    if not targets:
+        raise DomainError("No active locations match this rollout scope.")
+    for location in targets:
+        require_tier(actor, location, CapabilityTier.MANAGER)
+
+    org = source_version.library.organization
+    with transaction.atomic():
+        rollout = TemplateRollout.objects.create(
+            organization=org,
+            source_version=source_version,
+            scope=scope,
+            region=region if scope == RolloutScope.REGION else None,
+            initiated_by=actor,
+            state=RolloutState.PENDING,
+            total=len(targets),
+        )
+        TemplateRolloutTarget.objects.bulk_create(
+            [
+                TemplateRolloutTarget(organization=org, location=loc, rollout=rollout)
+                for loc in targets
+            ]
+        )
+        AuditEvent.record(
+            rollout, AuditVerb.ROLLOUT_STARTED, actor=actor,
+            meta={"scope": scope, "locations": len(targets)},
+        )
+    from .tasks import run_template_rollout
+
+    transaction.on_commit(lambda: run_template_rollout.delay(rollout.pk))
+    return rollout
+
+
+def execute_rollout(rollout: "TemplateRollout") -> "TemplateRollout":
+    """Apply the rollout's version to each target location, recording per-site
+    outcome. Safe to re-run: a target already applied is left alone."""
+    rollout.state = RolloutState.RUNNING
+    rollout.started_at = rollout.started_at or timezone.now()
+    rollout.save(update_fields=["state", "started_at", "updated_at"])
+
+    pending = rollout.targets.filter(
+        state__in=[RolloutTargetState.PENDING, RolloutTargetState.FAILED]
+    ).select_related("location")
+    for target in pending:
+        _apply_rollout_target(rollout, target)
+
+    with transaction.atomic():
+        rollout.recount()
+        rollout.finished_at = timezone.now()
+        rollout.save(update_fields=["total", "applied", "diverged", "failed", "state", "finished_at", "updated_at"])
+        AuditEvent.record(
+            rollout, AuditVerb.ROLLOUT_FINISHED, actor=rollout.initiated_by,
+            meta={"applied": rollout.applied, "diverged": rollout.diverged, "failed": rollout.failed},
+        )
+    return rollout
+
+
+def _apply_rollout_target(rollout: "TemplateRollout", target: "TemplateRolloutTarget") -> None:
+    try:
+        with transaction.atomic():
+            record = import_library_template(
+                location=target.location,
+                actor=rollout.initiated_by,
+                source_version=rollout.source_version,
+            )
+            target.template_import = record
+            target.diverged_items = getattr(record, "_diverged_items", [])
+            target.state = (
+                RolloutTargetState.DIVERGED if record.diverged else RolloutTargetState.APPLIED
+            )
+            target.detail = ""
+            target.applied_at = timezone.now()
+            target.save()
+    except Exception as exc:  # noqa: BLE001 - one bad site must not stop the rollout
+        logger.exception("Rollout %s failed at location %s", rollout.pk, target.location_id)
+        target.state = RolloutTargetState.FAILED
+        target.detail = str(exc)[:2000]
+        target.save(update_fields=["state", "detail", "updated_at"])
 
 
 def record_support_action(*, actor, location, action: str, reason: str, metadata: dict | None = None) -> SupportAction:

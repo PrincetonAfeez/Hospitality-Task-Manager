@@ -38,6 +38,9 @@ urlpatterns = [
         name="corrective_action_verify",
     ),
     path("locations/<int:location_id>/scorecard/", views.scorecard, name="scorecard"),
+    path("governance/", views.governance, name="governance"),
+    path("rollouts/launch/", views.rollout_launch, name="rollout_launch"),
+    path("rollouts/<int:rollout_id>/", views.rollout_detail, name="rollout_detail"),
     path("tasks/<int:task_id>/<str:action>/", views.task_action, name="task_action"),
     # Must stay last: <str:action> matches "log", "86", "incidents" and
     # "handoff" too, and previously sat above those literal routes -- so every

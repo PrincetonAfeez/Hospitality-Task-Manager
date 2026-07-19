@@ -23,6 +23,7 @@ from .enums import (
     CapabilityTier,
     CorrectiveActionKind,
     Priority,
+    RolloutScope,
     RunState,
 )
 from .models import (
@@ -30,11 +31,15 @@ from .models import (
     CorrectiveAction,
     DomainError,
     ExportRun,
+    LibraryTemplateVersion,
     Location,
     ManagerLogEntry,
     Notification,
+    Region,
     Shift,
     TaskInstance,
+    TemplateRollout,
+    TemplateRolloutTarget,
 )
 from .analytics import DEFAULT_WINDOW_DAYS, Window, location_scorecard, rollup
 from .policies import InsufficientTier, NotAMember, accessible_locations, require_member, require_tier
@@ -49,6 +54,7 @@ from .services import (
     reopen_task,
     replay_offline_mutation,
     request_export,
+    request_template_rollout,
     resolve_corrective_action,
     resolve_log_entry,
     skip_task,
@@ -524,6 +530,85 @@ class CorrectiveActionViewSet(
         payload.is_valid(raise_exception=True)
         capa = cancel_corrective_action(capa, reason=payload.validated_data["reason"], actor=request.user)
         return Response(self.get_serializer(capa).data)
+
+
+class RolloutTargetSerializer(serializers.ModelSerializer):
+    location_name = serializers.CharField(source="location.name", read_only=True)
+
+    class Meta:
+        model = TemplateRolloutTarget
+        fields = ["id", "location", "location_name", "state", "diverged_items", "detail", "applied_at"]
+
+
+class TemplateRolloutSerializer(serializers.ModelSerializer):
+    targets = RolloutTargetSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = TemplateRollout
+        fields = [
+            "id", "source_version", "scope", "region", "state", "initiated_by",
+            "total", "applied", "diverged", "failed", "started_at", "finished_at",
+            "created_at", "targets",
+        ]
+
+
+class TemplateRolloutCreateSerializer(serializers.Serializer):
+    source_version = serializers.IntegerField()
+    scope = serializers.ChoiceField(choices=RolloutScope.values)
+    region = serializers.IntegerField(required=False, allow_null=True)
+
+
+class TemplateRolloutViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.CreateModelMixin,
+    viewsets.GenericViewSet,
+):
+    """Launch and track template rollouts across a region or organization.
+
+    Create queues the rollout (202, PENDING) and a worker fans it out; poll the
+    resource for per-location state. Authorisation is enforced in the service by
+    target -- the caller must hold MANAGER+ at every location the rollout touches.
+    """
+
+    serializer_class = TemplateRolloutSerializer
+    permission_classes = [HasScope]
+    required_scope_map = {"read": ApiScope.READ_ROLLOUTS, "write": ApiScope.WRITE_ROLLOUTS}
+
+    def _accessible_org_ids(self):
+        return accessible_locations(self.request.user).values_list("organization_id", flat=True)
+
+    def get_queryset(self):
+        return (
+            TemplateRollout.objects.filter(organization_id__in=self._accessible_org_ids())
+            .select_related("source_version", "region", "initiated_by")
+            .prefetch_related("targets__location")
+            .order_by("-created_at")
+        )
+
+    def create(self, request, *args, **kwargs):
+        payload = TemplateRolloutCreateSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        org_ids = self._accessible_org_ids()
+        version = get_object_or_404(
+            LibraryTemplateVersion.objects.filter(library__organization_id__in=org_ids),
+            pk=payload.validated_data["source_version"],
+        )
+        region = None
+        if payload.validated_data["scope"] == RolloutScope.REGION:
+            region = get_object_or_404(
+                Region.objects.filter(organization_id__in=org_ids),
+                pk=payload.validated_data.get("region"),
+            )
+        rollout = request_template_rollout(
+            actor=request.user,
+            source_version=version,
+            scope=payload.validated_data["scope"],
+            region=region,
+        )
+        return Response(
+            self.get_serializer(rollout).data, status=status.HTTP_202_ACCEPTED
+        )
 
 
 class AnalyticsViewSet(viewsets.ViewSet):

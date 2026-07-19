@@ -1,0 +1,66 @@
+{% extends "shifts/base.html" %}
+{% block title %}Governance · Shift OS{% endblock %}
+{% block content %}
+<section class="governance">
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">Template governance</p>
+      <h1>Roll out checklists</h1>
+      <p class="subtle">Publish a library version across a region or the whole organization.</p>
+    </div>
+  </div>
+
+  <div class="work-grid">
+    <section class="panel">
+      <h2>Library versions</h2>
+      {% if versions %}
+        <div class="compact-list">
+          {% for version in versions %}
+            <div class="compact-row compact-row-stack">
+              <div>
+                <strong>{{ version.library.name }} · v{{ version.version }}</strong>
+                <p class="subtle">{{ version.notes|default:"" }}</p>
+              </div>
+              <form method="post" action="{% url 'rollout_launch' %}" class="evidence-form">
+                {% csrf_token %}
+                <input type="hidden" name="source_version" value="{{ version.id }}">
+                <select name="scope" class="field">
+                  <option value="organization">Whole organization</option>
+                  <option value="region">Region…</option>
+                </select>
+                <select name="region" class="field">
+                  <option value="">(region, if scoped)</option>
+                  {% for region in regions %}
+                    <option value="{{ region.id }}">{{ region.name }}</option>
+                  {% endfor %}
+                </select>
+                <button class="primary">Roll out</button>
+              </form>
+            </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p class="subtle">No library versions available to you.</p>
+      {% endif %}
+    </section>
+
+    <section class="panel">
+      <h2>Recent rollouts</h2>
+      <div class="compact-list">
+        {% for rollout in rollouts %}
+          <div class="compact-row">
+            <strong><a href="{% url 'rollout_detail' rollout.id %}">{{ rollout.source_version }}</a></strong>
+            <span>
+              {{ rollout.get_state_display }} ·
+              {{ rollout.applied }} applied / {{ rollout.diverged }} diverged
+              {% if rollout.failed %}/ <span class="warning-text">{{ rollout.failed }} failed</span>{% endif %}
+            </span>
+          </div>
+        {% empty %}
+          <p class="subtle">No rollouts yet.</p>
+        {% endfor %}
+      </div>
+    </section>
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,46 @@
+{% extends "shifts/base.html" %}
+{% block title %}Rollout · Shift OS{% endblock %}
+{% block content %}
+<section class="rollout">
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">Rollout</p>
+      <h1>{{ rollout.source_version }}</h1>
+      <p class="subtle">
+        {{ rollout.get_scope_display }}{% if rollout.region %} · {{ rollout.region.name }}{% endif %}
+        · started by {{ rollout.initiated_by }}
+      </p>
+    </div>
+    <div class="score-big">
+      <strong>{{ rollout.get_state_display }}</strong>
+      <span>state</span>
+    </div>
+  </div>
+
+  <section class="status-strip" aria-label="Rollout summary">
+    <div><strong>{{ rollout.total }}</strong><span>Locations</span></div>
+    <div><strong>{{ rollout.applied }}</strong><span>Applied</span></div>
+    <div><strong>{{ rollout.diverged }}</strong><span>Diverged</span></div>
+    <div><strong>{{ rollout.failed }}</strong><span>Failed</span></div>
+  </section>
+
+  <section class="panel">
+    <h2>Per-location result</h2>
+    <div class="compact-list">
+      {% for target in rollout.targets.all %}
+        <div class="compact-row compact-row-stack">
+          <div>
+            <strong>{{ target.location.name }}</strong>
+            {% if target.diverged_items %}
+              <p class="subtle">Preserved local edits: {{ target.diverged_items|join:", " }}</p>
+            {% elif target.detail %}
+              <p class="subtle warning-text">{{ target.detail|truncatechars:140 }}</p>
+            {% endif %}
+          </div>
+          <span class="chip-{{ target.state }}">{{ target.get_state_display }}</span>
+        </div>
+      {% endfor %}
+    </div>
+  </section>
+</section>
+{% endblock %}

@@ -229,6 +229,8 @@ class AuditVerb(models.TextChoices):
     IMPORT_RUN = "import.run", "Import run"
     EXPORT_RUN = "export.run", "Export run"
     TEMPLATE_IMPORTED = "template.imported", "Library template imported"
+    ROLLOUT_STARTED = "rollout.started", "Template rollout started"
+    ROLLOUT_FINISHED = "rollout.finished", "Template rollout finished"
     INTEGRATION_CONFIGURED = "integration.configured", "Integration configured"
     RETENTION_APPLIED = "retention.applied", "Retention policy applied"
     SUPPORT_ACTION = "support.action", "Support action taken"
@@ -264,6 +266,26 @@ class RunState(models.TextChoices):
     PENDING = "pending", "Pending"
     RUNNING = "running", "Running"
     SUCCEEDED = "succeeded", "Succeeded"
+    FAILED = "failed", "Failed"
+
+
+class RolloutScope(models.TextChoices):
+    ORGANIZATION = "organization", "Whole organization"
+    REGION = "region", "Region"
+
+
+class RolloutState(models.TextChoices):
+    PENDING = "pending", "Pending"
+    RUNNING = "running", "Running"
+    COMPLETED = "completed", "Completed"
+    PARTIAL = "partial", "Completed with failures"
+    FAILED = "failed", "Failed"
+
+
+class RolloutTargetState(models.TextChoices):
+    PENDING = "pending", "Pending"
+    APPLIED = "applied", "Applied"
+    DIVERGED = "diverged", "Applied, local edits preserved"
     FAILED = "failed", "Failed"
 
 
@@ -355,3 +377,5 @@ class ApiScope(models.TextChoices):
     READ_CORRECTIVE_ACTIONS = "corrective_actions:read", "Read corrective actions"
     WRITE_CORRECTIVE_ACTIONS = "corrective_actions:write", "Manage corrective actions"
     READ_ANALYTICS = "analytics:read", "Read analytics & scorecards"
+    READ_ROLLOUTS = "rollouts:read", "Read template rollouts"
+    WRITE_ROLLOUTS = "rollouts:write", "Launch template rollouts"
