@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+from datetime import timedelta
+
 from django.contrib.auth import get_user_model
 from django.core.exceptions import PermissionDenied, ValidationError as DjangoValidationError
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from rest_framework import mixins, serializers, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound
@@ -33,6 +36,7 @@ from .models import (
     Shift,
     TaskInstance,
 )
+from .analytics import DEFAULT_WINDOW_DAYS, Window, location_scorecard, rollup
 from .policies import InsufficientTier, NotAMember, accessible_locations, require_member, require_tier
 from .selectors import current_shift_for, dashboard_context, visible_tasks_for
 from .services import (
@@ -520,6 +524,50 @@ class CorrectiveActionViewSet(
         payload.is_valid(raise_exception=True)
         capa = cancel_corrective_action(capa, reason=payload.validated_data["reason"], actor=request.user)
         return Response(self.get_serializer(capa).data)
+
+
+class AnalyticsViewSet(viewsets.ViewSet):
+    """Location compliance & operations scorecards.
+
+    ``list`` returns a rollup across every location the caller can see, worst
+    compliance first (the multi-unit view). ``retrieve`` returns one location's
+    scorecard. Both accept ?days=N or ?since=&until= ISO timestamps.
+    """
+
+    permission_classes = [HasScope]
+    required_scope_map = {"read": ApiScope.READ_ANALYTICS}
+
+    def _window(self, request):
+        since = request.query_params.get("since")
+        until = request.query_params.get("until")
+        if since or until:
+            end = parse_datetime(until) if until else timezone.now()
+            start = parse_datetime(since) if since else None
+            if (since and start is None) or (until and end is None):
+                raise DRFValidationError({"detail": "since/until must be ISO 8601 timestamps."})
+            if start is None:
+                start = end - timedelta(days=DEFAULT_WINDOW_DAYS)
+            if start >= end:
+                raise DRFValidationError({"detail": "since must be before until."})
+            return Window(start=start, end=end)
+        days = request.query_params.get("days")
+        if days is not None:
+            try:
+                days = max(1, min(int(days), 366))
+            except ValueError as exc:
+                raise DRFValidationError({"detail": "days must be an integer."}) from exc
+            return Window.trailing(days=days)
+        return Window.trailing()
+
+    def list(self, request):
+        window = self._window(request)
+        cards = rollup(accessible_locations(request.user), window=window)
+        return Response({"count": len(cards), "results": cards})
+
+    def retrieve(self, request, pk=None):
+        location = get_object_or_404(accessible_locations(request.user), pk=pk)
+        require_member(request.user, location)
+        return Response(location_scorecard(location, window=self._window(request)))
 
 
 class OfflineReplaySerializer(serializers.Serializer):

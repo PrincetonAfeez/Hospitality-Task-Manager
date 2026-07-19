@@ -12,6 +12,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.templatetags.static import static
 from django.views.decorators.http import require_POST
 
+from .analytics import DEFAULT_WINDOW_DAYS, Window, location_scorecard, rollup
 from .enums import SHIFT_TRANSITIONS, CapabilityTier, EvidenceKind
 from .forms import (
     CorrectiveActionForm,
@@ -454,6 +455,27 @@ def corrective_action_verify(request: HttpRequest, capa_id: int) -> HttpResponse
     verify_corrective_action(capa, actor=request.user)
     messages.success(request, "Corrective action verified.")
     return redirect("shift_dashboard_location", location_id=capa.location_id)
+
+
+@login_required
+@_guard_domain_errors
+def scorecard(request: HttpRequest, location_id: int) -> HttpResponse:
+    """Manager-facing compliance & operations scorecard for a location, plus a
+    worst-first rollup across every location the viewer can see."""
+    location = get_object_or_404(accessible_locations(request.user), pk=location_id)
+    require_tier(request.user, location, CapabilityTier.MANAGER)
+    try:
+        days = max(1, min(int(request.GET.get("days", DEFAULT_WINDOW_DAYS)), 366))
+    except ValueError:
+        days = DEFAULT_WINDOW_DAYS
+    window = Window.trailing(days=days)
+    context = {
+        "location": location,
+        "days": days,
+        "card": location_scorecard(location, window=window),
+        "rollup": rollup(accessible_locations(request.user), window=window),
+    }
+    return render(request, "shifts/scorecard.html", context)
 
 
 def service_worker(request: HttpRequest) -> HttpResponse:

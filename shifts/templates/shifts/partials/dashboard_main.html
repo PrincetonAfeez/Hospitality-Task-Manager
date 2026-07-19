@@ -50,6 +50,9 @@
       {% elif shift.state == "closed" and can_manage %}
         <a class="button primary" href="{% url 'handoff_preview' shift.id %}">Handoff</a>
       {% endif %}
+      {% if can_manage %}
+        <a class="button" href="{% url 'scorecard' location.id %}">Scorecard</a>
+      {% endif %}
     </div>
   </section>
 

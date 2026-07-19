@@ -354,3 +354,4 @@ class ApiScope(models.TextChoices):
     WRITE_NOTIFICATIONS = "notifications:write", "Clear notifications"
     READ_CORRECTIVE_ACTIONS = "corrective_actions:read", "Read corrective actions"
     WRITE_CORRECTIVE_ACTIONS = "corrective_actions:write", "Manage corrective actions"
+    READ_ANALYTICS = "analytics:read", "Read analytics & scorecards"

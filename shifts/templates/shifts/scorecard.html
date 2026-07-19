@@ -1,0 +1,85 @@
+{% extends "shifts/base.html" %}
+{% block title %}Scorecard · Shift OS{% endblock %}
+{% block content %}
+<section class="scorecard">
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">{{ location.name }}</p>
+      <h1>Compliance scorecard</h1>
+      <p class="subtle">Last {{ days }} days · business {{ card.window.business_start }} to {{ card.window.business_end }}</p>
+    </div>
+    <div class="state-actions">
+      <a class="button {% if days == 7 %}primary{% endif %}" href="?days=7">7d</a>
+      <a class="button {% if days == 30 %}primary{% endif %}" href="?days=30">30d</a>
+      <a class="button {% if days == 90 %}primary{% endif %}" href="?days=90">90d</a>
+    </div>
+  </div>
+
+  <section class="score-hero">
+    <div class="score-big">
+      <strong>{% if card.compliance_score is not None %}{{ card.compliance_score }}{% else %}—{% endif %}</strong>
+      <span>Compliance score</span>
+    </div>
+    <p class="subtle score-note">
+      A directional blend of task completion, on-time performance and evidence quality,
+      penalised for currently-overdue corrective actions. Not a calibrated metric.
+    </p>
+  </section>
+
+  <section class="status-strip" aria-label="Task metrics">
+    <div><strong>{{ card.tasks.total }}</strong><span>Tasks</span></div>
+    <div><strong>{% if card.tasks.completion_rate is not None %}{% widthratio card.tasks.completion_rate 1 100 %}%{% else %}—{% endif %}</strong><span>Completed</span></div>
+    <div><strong>{% if card.tasks.on_time_rate is not None %}{% widthratio card.tasks.on_time_rate 1 100 %}%{% else %}—{% endif %}</strong><span>On time</span></div>
+    <div><strong>{{ card.tasks.overdue }}</strong><span>Overdue now</span></div>
+  </section>
+
+  <div class="work-grid">
+    <section class="panel">
+      <h2>Food safety & evidence</h2>
+      <div class="compact-list">
+        <div class="compact-row"><strong>Evidence captured</strong><span>{{ card.evidence.total }}</span></div>
+        <div class="compact-row"><strong>Evidence pass rate</strong><span>{% if card.evidence.pass_rate is not None %}{% widthratio card.evidence.pass_rate 1 100 %}%{% else %}—{% endif %}</span></div>
+        <div class="compact-row"><strong>Evidence rejected</strong><span>{{ card.evidence.failed }}</span></div>
+        <div class="compact-row"><strong>Standard misses</strong><span>{{ card.standards.misses }}</span></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Corrective actions</h2>
+      <div class="compact-list">
+        <div class="compact-row"><strong>Raised</strong><span>{{ card.corrective_actions.raised }}</span></div>
+        <div class="compact-row"><strong>Open now</strong><span>{{ card.corrective_actions.open }}</span></div>
+        <div class="compact-row"><strong>Overdue now</strong><span class="{% if card.corrective_actions.overdue %}warning-text{% endif %}">{{ card.corrective_actions.overdue }}</span></div>
+        <div class="compact-row"><strong>Avg time to resolve</strong><span>{% if card.corrective_actions.avg_resolution_hours is not None %}{{ card.corrective_actions.avg_resolution_hours }}h{% else %}—{% endif %}</span></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Incidents & overrides</h2>
+      <div class="compact-list">
+        <div class="compact-row"><strong>Incidents</strong><span>{{ card.incidents.total }}</span></div>
+        <div class="compact-row"><strong>Open incidents</strong><span>{{ card.incidents.open }}</span></div>
+        <div class="compact-row"><strong>Force-opens</strong><span>{{ card.shift_overrides.force_open }}</span></div>
+        <div class="compact-row"><strong>Force-closes</strong><span>{{ card.shift_overrides.force_close }}</span></div>
+      </div>
+    </section>
+  </div>
+
+  {% if rollup|length > 1 %}
+    <section class="panel">
+      <h2>Locations, worst compliance first</h2>
+      <div class="compact-list">
+        {% for row in rollup %}
+          <div class="compact-row">
+            <strong>
+              <a href="{% url 'scorecard' row.location_id %}?days={{ days }}">{{ row.location_name }}</a>
+            </strong>
+            <span>{% if row.compliance_score is not None %}{{ row.compliance_score }}{% else %}—{% endif %}
+              · {{ row.corrective_actions.overdue }} overdue CAPA</span>
+          </div>
+        {% endfor %}
+      </div>
+    </section>
+  {% endif %}
+</section>
+{% endblock %}
