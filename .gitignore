@@ -24,6 +24,7 @@ htmlcov/
 .env.*
 !.env.example
 
+Old Scope/
 
 # AI assistant / agent tooling — keep local only, never publish
 .cursor/
