@@ -16,35 +16,268 @@ audit:
       - frontend_app
     accepted_limitations:
       - "Single-region deploy; no multi-region active-active"
-      - "No SSO/SAML/SCIM or MFA in this release"
+      - "No SSO/SAML/SCIM or MFA in this release (password + session/API-token only)"
       - "No malware/AV scanner on uploads (type/size/decompression only)"
-      - "No native mobile apps; English UI"
+      - "No native mobile apps; English-only UI"
       - "Celery beat is a singleton by ops convention (Procfile)"
-      - "Dependabot on requirements ranges; no hashed lockfile"
+      - "Dependabot on requirements.txt ranges; no hashed lockfile"
       - "Procfile/buildpack deploy; no first-party Dockerfile"
       - "Provider PITR is primary; manage.py backup is the portable floor"
+      - "Signup may reveal that an email is already registered"
+      - "GDPR JSON export caps large audit histories and references evidence by storage path"
+      - "No productized Celery DLQ; failed tasks surface in worker logs"
+      - "No WebSocket/realtime module (PWA + optional Web Push only)"
   findings:
-    - check_id: FIX_PASS_2026_11
+    # --- Universal Core ---
+    - check_id: U1
+      status: fail
+      severity: high
+      evidence: "shiftos-export-1.json:17-20 contains owner@copperpot.com team emails and is tracked/present in the working tree; not listed in .gitignore. Mitigation: .env gitignored (.gitignore:22-25); SECRET_KEY required in prod (config/settings.py:47-48)."
+      note: "Remove committed tenant export artifacts from the repo and gitignore *.json export dumps."
+    - check_id: U2
       status: pass
       severity: none
-      evidence: "F01–F27 implemented in code + tests/test_audit_fix_pass.py"
-      note: "Re-verify with full pytest after this pass"
+      evidence: "README.md:41-63 local setup; Procfile worker/beat/web; CI manage.py check --deploy with MEDIA_DURABLE=1 (.github/workflows/ci.yml:101-142)."
+      note: ""
+    - check_id: U3
+      status: pass
+      severity: none
+      evidence: "README signup→dashboard path; shifts/services.py:signup_restaurant; tests/test_operability.py and 704-passing suite covering core workflows."
+      note: ""
+    - check_id: U4
+      status: pass
+      severity: none
+      evidence: "shifts/api.py:87-114 maps DomainError/SubscriptionBlocked/InsufficientTier to 4xx/402; DEBUG refuse outside development (config/settings.py:37-41)."
+      note: ""
+    - check_id: U5
+      status: pass
+      severity: none
+      evidence: "requirements.txt declared; .github/dependabot.yml watches ranges. Hashed lockfile absence is an accepted limitation (taskmanagerfeature.md:99)."
+      note: ""
+    - check_id: U6
+      status: pass
+      severity: none
+      evidence: "Request-ID structured logging (config/settings.py:493-512); /healthz and /readyz (shifts/views.py:258-282); optional Sentry (config/settings.py:549-567)."
+      note: ""
+    - check_id: U7
+      status: fail
+      severity: medium
+      evidence: "shifts/templates/shifts/privacy.html:6 is an explicit placeholder; privacy.html:12 claims export from billing page while routes are settings/export/ (shifts/urls.py:70). Region rollup docs imply worst-first across locations but view caps by name first (shifts/views.py:1330)."
+      note: "Replace placeholder privacy; fix export location; document rollup 50-location cap after scoring."
+    - check_id: U8
+      status: pass
+      severity: none
+      evidence: "Django AUTH_PASSWORD_VALIDATORS (config/settings.py:162-167); secure cookies/HSTS outside DEV (201-218); FIELD_ENCRYPTION_KEY required in prod (246-250)."
+      note: ""
+    - check_id: U9
+      status: fail
+      severity: high
+      evidence: "manage.py backup + docs/DISASTER_RECOVERY.md exist with RTO/RPO, but DISASTER_RECOVERY.md:35-36 schedules quarterly restore rehearsal with no in-repo evidence a restore was ever executed."
+      note: "Framework: an untested backup is a fail — record a restore drill artifact or CI restore smoke."
+    - check_id: U10
+      status: pass
+      severity: none
+      evidence: "docs/DISASTER_RECOVERY.md:38-45 rollback; README.md:202-206 migration expand/contract guidance."
+      note: ""
+    # --- ENTERPRISE stage (SSO n/a via accepted limitation) ---
+    - check_id: ENT1_tenant_isolation_tests
+      status: pass
+      severity: none
+      evidence: "tests/test_security_and_tenancy.py; tests/test_analytics.py:218-235 token/location isolation."
+      note: ""
+    - check_id: ENT2_audit_log_immutability
+      status: pass
+      severity: none
+      evidence: "AuditEvent blocks delete/update; purge only via retention/delete_tenant sanctioned path (models + services.delete_tenant)."
+      note: ""
+    - check_id: ENT3_sso_scim
+      status: n/a
+      severity: none
+      evidence: "Accepted limitation: no SSO/SAML/SCIM/MFA (README.md:222-224; taskmanagerfeature.md:98-99)."
+      note: ""
+    - check_id: ENT4_data_residency_retention
+      status: pass
+      severity: none
+      evidence: "DataRetentionPolicy model + apply_retention Celery beat; docs/DISASTER_RECOVERY.md RTO/RPO."
+      note: ""
+    - check_id: ENT5_dr_tested_runbook
+      status: fail
+      severity: high
+      evidence: "docs/DISASTER_RECOVERY.md documents procedure but no tested-runbook evidence in-repo (same as U9)."
+      note: "Produce a dated restore drill record."
+    - check_id: ENT6_pen_test_or_security_review
+      status: fail
+      severity: medium
+      evidence: "No penetration-test report or third-party security review artifact in-repo."
+      note: "Not claimed as complete; still required at ENTERPRISE stage."
+    - check_id: ENT7_compliance_mapping
+      status: fail
+      severity: medium
+      evidence: "GDPR export/erase tooling exists but privacy.html is placeholder; no SOC2 control map."
+      note: "Ship counsel-reviewed privacy/terms before commercial launch."
+    - check_id: ENT8_subprocessor_list
+      status: fail
+      severity: low
+      evidence: "privacy.html lists email/Stripe/AI/Sentry incompletely and omits labor schedulers, Twilio SMS, Web Push."
+      note: "Extend processor list for 7shifts/HotSchedules/Sling/When I Work/SMS/push."
+    - check_id: LAUNCH_ci
+      status: pass
+      severity: none
+      evidence: ".github/workflows/ci.yml runs ruff, migrations, pytest SQLite+Postgres, deploy checks, collectstatic."
+      note: ""
+    - check_id: LAUNCH_rate_limits
+      status: pass
+      severity: none
+      evidence: "shifts/ratelimit.py; login/signup/invite/payment/AI throttles in views; DRF throttles config/settings.py."
+      note: ""
+    - check_id: LAUNCH_export_erase
+      status: pass
+      severity: none
+      evidence: "settings/export + erase request views; manage.py delete_tenant hard erase."
+      note: ""
+    - check_id: LAUNCH_incident_docs
+      status: pass
+      severity: none
+      evidence: "docs/INCIDENT_RESPONSE.md present."
+      note: ""
+    - check_id: LAUNCH_terms_privacy
+      status: fail
+      severity: medium
+      evidence: "signup.html links terms/privacy; privacy.html:6 placeholder."
+      note: "Counsel-reviewed policies required before taking cards."
+    - check_id: GROWTH_slos_load
+      status: fail
+      severity: low
+      evidence: "No SLO definitions or load-test artifacts in-repo."
+      note: "Accepted as non-blocking at current scale; still a GROWTH gap."
+    - check_id: GROWTH_queue_visibility
+      status: pass
+      severity: none
+      evidence: "reconcile_pending_jobs + RUNNING reclaim; README documents log-only DLQ as accepted limitation."
+      note: ""
+    - check_id: GROWTH_adrs
+      status: pass
+      severity: none
+      evidence: "docs/adr/ present (e.g. state machines)."
+      note: ""
+    # --- Modules ---
+    - check_id: AUTH1
+      status: pass
+      severity: none
+      evidence: "Django password hashers; session auth + hashed ApiToken; invite token_hash; rate-limited login/signup."
+      note: ""
+    - check_id: AUTH2_mfa
+      status: n/a
+      severity: none
+      evidence: "MFA absence documented as accepted limitation."
+      note: ""
+    - check_id: MT1
+      status: pass
+      severity: none
+      evidence: "TenantScoped organization reconciliation; membership-gated selectors; cross-tenant tests."
+      note: ""
+    - check_id: MT2_deletion
+      status: pass
+      severity: none
+      evidence: "delete_tenant cascades org-scoped rows including RosterAssignment; purges evidence blobs."
+      note: ""
+    - check_id: API1
+      status: pass
+      severity: none
+      evidence: "/api/v1/ versioned; OpenAPI at /api/v1/schema/; HasScope on viewsets."
+      note: ""
+    - check_id: API2_labor_window_hours
+      status: pass
+      severity: none
+      evidence: "IntegrationViewSet.sync validates window_hours → 400 (shifts/api.py sync action)."
+      note: ""
+    - check_id: JOBS1
+      status: pass
+      severity: none
+      evidence: "Celery retries/backoff; reconcile_pending_jobs reclaim; beat schedule in settings."
+      note: ""
+    - check_id: DATA1
+      status: pass
+      severity: none
+      evidence: "Migrations through 0018; Fernet for integration secrets; retention policies."
+      note: ""
+    - check_id: DATA2_export_completeness
+      status: fail
+      severity: high
+      evidence: "export_tenant (shifts/services.py:3519-3688) omits RosterAssignment employee PII and PushSubscription/notification SMS fields despite storing them (models RosterAssignment/PushSubscription; migration 0018)."
+      note: "GDPR portability incomplete for labor roster and push/SMS prefs."
+    - check_id: FILE1
+      status: pass
+      severity: none
+      evidence: "Evidence size/pixel validation; membership-gated /evidence/<id>/; AV out of scope per accepted limitations."
+      note: ""
+    - check_id: EMAIL1
+      status: pass
+      severity: none
+      evidence: "NotificationPreference enforced; digests/weekly owner email; deliver_email retries; webhook signing + SSRF pinning at delivery (shifts/webhooks.py)."
+      note: ""
+    - check_id: EMAIL2_push_ssrf
+      status: fail
+      severity: high
+      evidence: "register_push_subscription accepts any endpoint URL (shifts/services.py:4078-4093); with WEB_PUSH_VAPID_PRIVATE_KEY set, notify_channels.send_web_push POSTs via pywebpush with no host allowlist (shifts/notify_channels.py:37-60); API at notifications/push-subscribe/."
+      note: "Allowlist FCM/Mozilla/Apple push hosts; reject private IPs."
+    - check_id: INT1_labor_ssrf
+      status: fail
+      severity: critical
+      evidence: "HotSchedulesGateway uses tenant config api_base then urllib.request.urlopen with no allowlist/pinning (shifts/labor.py:187-203, _get_json:100-113). IntegrationUpsertSerializer accepts arbitrary config (shifts/api.py)."
+      note: "Ignore per-tenant api_base or allowlist partner hosts; pin egress like webhooks."
+    - check_id: INT2_upsert_skips_clean
+      status: fail
+      severity: high
+      evidence: "upsert_integration saves IntegrationConnection without full_clean() (shifts/services.py:3893-3912); webhook URL validation only in Model.clean() (shifts/models.py:2161-2174)."
+      note: "Call full_clean() or validate_webhook_url for provider=webhook before save."
+    - check_id: INT3_degrade
+      status: pass
+      severity: none
+      evidence: "Billing/AI/labor Fake adapters; LABOR_USE_FAKE/BILLING_GATEWAY defaults; signup survives BillingError."
+      note: ""
+    - check_id: AI1
+      status: pass
+      severity: none
+      evidence: "FakeLLM default; Anthropic optional; handoff summary grounded in frozen packet; rate_limit on AI view; privacy mentions Anthropic when enabled."
+      note: ""
+    - check_id: AI2_privacy_base
+      status: fail
+      severity: medium
+      evidence: "privacy.html:6 placeholder undermines AI/subprocessor disclosure quality."
+      note: "Same as LAUNCH_terms_privacy."
+    - check_id: FE1
+      status: pass
+      severity: none
+      evidence: "Django templates + HTMX; CSRF on forms; CSP middleware; service worker precaches static only."
+      note: ""
+    - check_id: FE2_region_rollup_cap
+      status: fail
+      severity: medium
+      evidence: "shifts/views.py:1330 entitled_locations().order_by('name')[:50] then rollup sorts by score — worst sites beyond alpha-50 omitted."
+      note: "Score then slice, or raise/document the cap."
   scope_honesty:
-    overclaims: []
-    undocumented_behavior: []
+    overclaims:
+      - "Prior docs/audit_framework_saas_report.yaml claimed ENTERPRISE with zero Critical/High after F01–F27; labor/push SSRF and export gaps remain."
+      - "Privacy policy presented at signup is explicitly a placeholder (privacy.html:6)."
+      - "Region rollup is multi-location scorecard with a silent 50-cap by name, not a true region-hierarchy home."
+    undocumented_behavior:
+      - "Self-serve erasure is request + operator CLI, not instant hard-delete from the UI."
+      - "Labor roster PII and push subscriptions are stored but omitted from GDPR export_tenant."
+      - "HotSchedules integration accepts config.api_base enabling server-side fetch to arbitrary URLs."
   security_posture:
     exposed_surfaces:
       - "Public web: signup/login/password-reset/invite-accept/billing webhook"
-      - "Authenticated HTMX dashboard"
-      - "Bearer /api/v1/* with location-bound scoped tokens"
+      - "Authenticated HTMX dashboard + integrations/regions settings"
+      - "Bearer /api/v1/* including labor/integrations/push-subscribe"
       - "Django admin (staff)"
       - "Unauthenticated /healthz /readyz /sw.js"
-    strongest_control: "Tenant scoping + ApiToken location/membership bind + entitlement gating"
-    weakest_control: "Invite secret still travels in email query string for form populate (not path)"
+    strongest_control: "TenantScoped membership + ApiToken location/scope bind + Fernet integration secrets + webhook IP-pinned delivery"
+    weakest_control: "Labor HotSchedules api_base and Web Push endpoint SSRF (server-side fetch/POST to attacker URLs)"
   summary:
-    critical: 0
-    high: 0
-    medium: 0
-    low: 0
+    critical: 1
+    high: 5
+    medium: 5
+    low: 2
     pass_gate: not_yet
-    verdict: "Fix pass applied for all 27 audit findings; run full suite before flipping pass_gate to production_ready."
+    verdict: "Not production-ready: Critical HotSchedules SSRF plus High gaps in push SSRF, webhook upsert validation, GDPR export completeness, untested restore, and a committed PII export file block the gate."
