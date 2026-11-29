@@ -23,3 +23,20 @@ htmlcov/
 .env
 .env.*
 !.env.example
+
+
+# AI assistant / agent tooling — keep local only, never publish
+.cursor/
+.claude/
+.codex/
+.aider/
+.continue/
+.windsurf/
+.gemini/
+.github/copilot-instructions.md
+.cursorrules
+.cursorignore
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+.aider*
