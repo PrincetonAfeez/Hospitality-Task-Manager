@@ -1,5 +1,7 @@
 django>=6.0,<6.1
 djangorestframework>=3.17,<3.18
+# Machine-readable OpenAPI schema at /api/v1/schema/.
+drf-spectacular>=0.28,<0.29
 celery>=5.6,<5.7
 redis>=6.4,<7
 django-redis>=5.4,<6
@@ -8,8 +10,18 @@ dj-database-url>=3,<4
 django-environ>=0.13,<0.14
 django-htmx>=1.27,<2
 whitenoise>=6.7,<7
+# Production WSGI server (see Procfile). runserver is dev-only.
+gunicorn>=23,<24
 pillow>=11,<12
 # HEIC/HEIF is the iPhone camera default; Pillow cannot decode it unaided.
 pillow-heif>=1.4,<2
 # Compliance report PDFs. Pure-Python, no system libraries.
 reportlab>=4,<5
+# Fernet encryption for IntegrationConnection secrets.
+cryptography>=43,<50
+# Stripe Billing (required when BILLING_GATEWAY=stripe).
+stripe>=11,<13
+
+# Optional extras (install separately when enabled):
+#   pip install -r requirements-ai.txt
+#   pip install -r requirements-observability.txt
