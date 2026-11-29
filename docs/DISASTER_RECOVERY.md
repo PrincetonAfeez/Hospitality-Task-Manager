@@ -33,7 +33,8 @@ Schedule the portable backup daily; encrypt the artifacts at rest; store off-box
    open one evidence file and one handoff.
 
 Rehearse this on a scratch database at least once per quarter. An unrehearsed
-backup is not a restore plan.
+backup is not a restore plan. CI runs a portable backup smoke on every push;
+dated drill records live in `docs/RESTORE_DRILL.md`.
 
 ## Deploy rollback
 
