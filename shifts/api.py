@@ -1242,10 +1242,15 @@ class IntegrationViewSet(
         conn = self.get_object()
         if conn.provider not in set(LABOR_PROVIDERS) | {"fake"}:
             raise DRFValidationError({"detail": "Only labor providers support roster sync."})
+        raw_hours = request.data.get("window_hours", 18)
+        try:
+            window_hours = max(1, min(int(raw_hours or 18), 48))
+        except (TypeError, ValueError):
+            raise DRFValidationError({"window_hours": "Must be an integer between 1 and 48."})
         result = sync_labor_roster(
             location=conn.location,
             actor=request.user,
             provider=conn.provider,
-            window_hours=int(request.data.get("window_hours") or 18),
+            window_hours=window_hours,
         )
         return Response(result)

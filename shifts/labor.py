@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 from typing import Protocol
 
 from django.conf import settings
@@ -120,7 +120,7 @@ class _HttpLaborGateway:
         if dt is None:
             raise LaborError(f"{self.provider}: could not parse datetime {value!r}")
         if timezone.is_naive(dt):
-            dt = timezone.make_aware(dt, timezone.utc)
+            dt = timezone.make_aware(dt, dt_timezone.utc)
         return dt
 
 

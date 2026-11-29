@@ -1003,10 +1003,10 @@ IMMEDIATE_EMAIL_VERBS = frozenset(
     {
         NotificationVerb.ESCALATED,
         NotificationVerb.CERT_EXPIRING,
-        NotificationVerb.HANDOFF_READY,
     }
 )
 # Verbs that may also fan out to SMS / web push when the user opted in.
+# Handoff-ready is push/SMS-only (not immediate email) so digests stay calm.
 IMMEDIATE_PUSH_SMS_VERBS = frozenset(
     {
         NotificationVerb.ESCALATED,
