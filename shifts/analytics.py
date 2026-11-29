@@ -28,6 +28,11 @@ from .enums import (
     ResolutionState,
     TaskState,
 )
+
+# Score-then-cap for multi-location rollups (web + API). Prevents unbounded
+# per-location scorecard work for large orgs while keeping worst sites first.
+ROLLUP_SCORE_LIMIT = 500
+ROLLUP_RESULT_LIMIT = 50
 from .models import (
     AuditEvent,
     CorrectiveAction,
@@ -207,9 +212,13 @@ def rollup(locations, window: Window | None = None, now: datetime | None = None)
     One scorecard is a handful of aggregate queries; a rollup is that per
     location. Fine for a district (tens of sites); a chain-wide roll-up should
     move to a materialised nightly summary rather than compute live.
+
+    Callers should pass at most ``ROLLUP_SCORE_LIMIT`` locations; this function
+    also truncates to ``ROLLUP_RESULT_LIMIT`` after sorting (worst first).
     """
     now = now or timezone.now()
     window = window or Window.trailing(now=now)
+    locations = list(locations)[:ROLLUP_SCORE_LIMIT]
     cards = [location_scorecard(loc, window=window, now=now) for loc in locations]
     cards.sort(key=lambda c: (c["compliance_score"] is None, c["compliance_score"] or 0))
-    return cards
+    return cards[:ROLLUP_RESULT_LIMIT]

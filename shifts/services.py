@@ -3537,10 +3537,13 @@ def export_tenant(organization) -> dict:
         ManagerLogEntry,
         Membership,
         Notification,
+        NotificationPreference,
         OfflineReplayConflict,
         OrganizationMembership,
         Payment,
+        PushSubscription,
         RegionMembership,
+        RosterAssignment,
         Shift,
         Subscription,
         SupportAction,
@@ -3554,6 +3557,17 @@ def export_tenant(organization) -> dict:
         return list(model.objects.filter(organization=org).values(*fields))
 
     audit_total = AuditEvent.objects.filter(organization=org).count()
+    member_ids = set(
+        Membership.objects.filter(organization=org).values_list("user_id", flat=True)
+    ) | set(
+        OrganizationMembership.objects.filter(organization=org).values_list(
+            "user_id", flat=True
+        )
+    ) | set(
+        RegionMembership.objects.filter(region__organization=org).values_list(
+            "user_id", flat=True
+        )
+    )
 
     return {
         "audit_events_truncated": audit_total > audit_cap,
@@ -3637,6 +3651,38 @@ def export_tenant(organization) -> dict:
         "integrations": list(
             IntegrationConnection.objects.filter(organization=org).values(
                 "provider", "status", "config", "last_synced_at", "location__name"
+            )
+        ),
+        "roster_assignments": list(
+            RosterAssignment.objects.filter(organization=org).values(
+                "location__name",
+                "provider",
+                "external_id",
+                "employee_name",
+                "employee_email",
+                "role",
+                "starts_at",
+                "ends_at",
+                "synced_at",
+            )
+        ),
+        "notification_preferences": list(
+            NotificationPreference.objects.filter(user_id__in=member_ids).values(
+                "user__username",
+                "user__email",
+                "email_immediate",
+                "daily_digest",
+                "sms_immediate",
+                "push_immediate",
+                "phone_number",
+            )
+        ),
+        "push_subscriptions": list(
+            PushSubscription.objects.filter(user_id__in=member_ids).values(
+                "user__username",
+                "endpoint",
+                "user_agent",
+                "created_at",
             )
         ),
         "offline_conflicts": rows(
@@ -3882,6 +3928,8 @@ def upsert_integration(
     status: str | None = None,
 ):
     """Create or update an IntegrationConnection for a location."""
+    from django.core.exceptions import ValidationError
+
     from .enums import IntegrationStatus
     from .labor import LABOR_PROVIDERS, PROVIDER_LABELS
 
@@ -3890,18 +3938,27 @@ def upsert_integration(
     allowed = set(LABOR_PROVIDERS) | {"webhook", "pos", "fake"}
     if provider not in allowed:
         raise DomainError(f"Unknown integration provider: {provider!r}")
+    if config is not None:
+        # Drop tenant-controlled egress overrides (HotSchedules api_base SSRF).
+        config = {k: v for k, v in dict(config).items() if k != "api_base"}
     with transaction.atomic():
-        conn, _ = IntegrationConnection.objects.get_or_create(
-            location=location,
-            provider=provider,
-            defaults={
-                "organization": location.organization,
-                "status": status or IntegrationStatus.CONFIGURED,
-                "config": config or {},
-            },
+        conn = (
+            IntegrationConnection.objects.select_for_update()
+            .filter(location=location, provider=provider)
+            .first()
         )
+        if conn is None:
+            conn = IntegrationConnection(
+                location=location,
+                organization=location.organization,
+                provider=provider,
+                status=status or IntegrationStatus.CONFIGURED,
+                config=config or {},
+            )
         if config is not None:
             conn.config = config
+        elif isinstance(conn.config, dict) and "api_base" in conn.config:
+            conn.config = {k: v for k, v in conn.config.items() if k != "api_base"}
         if secrets is not None:
             conn.set_secrets(secrets)
         if status is not None:
@@ -3909,6 +3966,10 @@ def upsert_integration(
         elif secrets or config:
             conn.status = IntegrationStatus.CONNECTED
         conn.last_error = ""
+        try:
+            conn.full_clean()
+        except ValidationError as exc:
+            raise DomainError("; ".join(exc.messages)) from exc
         conn.save()
     DomainEvent.record(
         conn,
@@ -3917,6 +3978,26 @@ def upsert_integration(
         payload={"provider": provider, "label": PROVIDER_LABELS.get(provider, provider)},
     )
     return conn
+
+
+def disconnect_integration(*, location, actor, connection) -> str:
+    """Remove an integration and clear synced roster rows for that provider."""
+    from .models import RosterAssignment
+
+    require_tier(actor, location, CapabilityTier.MANAGER)
+    if connection.location_id != location.id:
+        raise DomainError("Integration does not belong to this location.")
+    provider = connection.provider
+    with transaction.atomic():
+        RosterAssignment.objects.filter(location=location, provider=provider).delete()
+        connection.delete()
+    DomainEvent.record(
+        location,
+        "IntegrationDisconnected",
+        actor=actor,
+        payload={"provider": provider},
+    )
+    return provider
 
 
 def sync_labor_roster(*, location, actor, provider: str, window_hours: int = 18) -> dict:
@@ -4077,10 +4158,12 @@ def send_weekly_owner_emails(now=None) -> int:
 
 def register_push_subscription(*, user, endpoint: str, p256dh: str, auth: str, user_agent: str = ""):
     from .models import PushSubscription
+    from .notify_channels import validate_push_endpoint
 
     endpoint = (endpoint or "").strip()
     if not endpoint or not p256dh or not auth:
         raise DomainError("Invalid push subscription.")
+    endpoint = validate_push_endpoint(endpoint)
     sub, _ = PushSubscription.objects.update_or_create(
         endpoint=endpoint,
         defaults={

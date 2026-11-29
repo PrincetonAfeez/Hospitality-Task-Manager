@@ -3,9 +3,33 @@
 {% block content %}
 <section class="doc">
   <h1>Terms of Service</h1>
-  <p class="subtle">Placeholder terms for the Shift OS operating-floor product. Replace with counsel-reviewed terms before commercial launch.</p>
-  <p>By creating an account you agree to use Shift OS for lawful restaurant-operations purposes, to keep your credentials secure, and to accept that the service is provided on a best-effort basis without a contractual uptime guarantee.</p>
-  <p>You retain ownership of your operational data. Account deletion and data export are available on request and via the billing page.</p>
-  <p><a href="{% url 'privacy' %}">Privacy Policy</a></p>
+  <p class="subtle">Effective {% now "F j, Y" %}. These terms govern use of Shift OS. Have counsel adapt them for your jurisdiction before commercial launch.</p>
+
+  <h2>The service</h2>
+  <p>Shift OS is a multi-tenant hospitality operations product for restaurant operators and their staff. It provides shift checklists, evidence capture, incidents, corrective actions, handoffs, certifications, analytics, and optional integrations (billing, labor schedulers, SMS, Web Push, AI summaries).</p>
+
+  <h2>Accounts &amp; access</h2>
+  <p>You must provide accurate account information and keep credentials confidential. Organization owners are responsible for who they invite, capability tiers granted, and API tokens issued. You may only use Shift OS for lawful restaurant-operations purposes.</p>
+
+  <h2>Your data</h2>
+  <p>You retain ownership of operational data you enter or import. You grant the deployment operator a limited license to host, process, and back up that data solely to provide the service. See the <a href="{% url 'privacy' %}">Privacy Policy</a> for processors and retention.</p>
+
+  <h2>Export &amp; deletion</h2>
+  <p>Organization owners can download a JSON export from <strong>Settings → Export</strong> (<code>/settings/export/</code>). Permanent erasure can be requested from the same settings area; after verification, operators remove organization records, uploaded files, and audit trail via a controlled offboarding process.</p>
+
+  <h2>Integrations &amp; third parties</h2>
+  <p>If you connect labor schedulers, Stripe, Twilio, Web Push, Anthropic, or similar providers, you authorize Shift OS to exchange the data those features require using credentials you supply. Outages or policy changes at those providers are outside Shift OS control; core floor workflows are designed to degrade without them.</p>
+
+  <h2>Acceptable use</h2>
+  <p>Do not probe or attack the service, attempt to access another tenant’s data, upload malware, scrape the product at abusive rates, or use the service to violate employment, food-safety, or privacy law. We may suspend accounts that create security or abuse risk.</p>
+
+  <h2>Availability &amp; liability</h2>
+  <p>The service is provided on a best-effort basis. Operational targets (for example those in <code>docs/SLOS.md</code>) are engineering goals, not a contractual uptime guarantee, unless a separate written agreement says otherwise. To the fullest extent permitted by law, liability is limited to fees paid for the service in the three months before the claim (or zero for unpaid deployments).</p>
+
+  <h2>Changes</h2>
+  <p>We may update these terms; material changes will be posted on this page with an updated effective date. Continued use after the effective date constitutes acceptance.</p>
+
+  <h2>Contact</h2>
+  <p>Questions about these terms: use in-app Settings or email your deployment’s operations contact.</p>
 </section>
 {% endblock %}

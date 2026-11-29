@@ -3,20 +3,38 @@
 {% block content %}
 <section class="doc">
   <h1>Privacy Policy</h1>
-  <p class="subtle">Placeholder policy. Replace with a counsel-reviewed policy before commercial launch.</p>
+  <p class="subtle">Effective {% now "F j, Y" %}. This notice describes how Shift OS processes personal data for restaurant operators and their staff. Have counsel review before commercial launch in your jurisdiction.</p>
+
+  <h2>Who we are</h2>
+  <p>Shift OS is a multi-tenant hospitality operations product. The organization that creates an account is the controller of operational records for its restaurants; the deployment operator processes that data to provide the service.</p>
 
   <h2>What we store</h2>
-  <p>Account details (name, email), your restaurant's operational records (shifts, tasks, evidence photos, incidents, corrective actions, certifications), and an audit trail of actions taken in the app.</p>
+  <ul>
+    <li>Account details (name, email, password hash).</li>
+    <li>Restaurant operational records: shifts, tasks, evidence photos, incidents, corrective actions, certifications, manager logs, handoffs.</li>
+    <li>Labor roster snapshots synced from connected schedulers (employee name, email, role, shift window).</li>
+    <li>Notification preferences (email / SMS / Web Push), SMS phone numbers when provided, and browser push subscription endpoints.</li>
+    <li>An audit trail of actions taken in the app.</li>
+  </ul>
 
   <h2>Data export &amp; deletion</h2>
-  <p>Organization owners can download a JSON export of their restaurant's records from the billing page. Permanent erasure can be requested from the same page; after verification, operators remove the organization's records, uploaded files, and audit trail (via a controlled offboarding process).</p>
+  <p>Organization owners can download a JSON export of their restaurant's records from <strong>Settings → Export</strong> (<code>/settings/export/</code>). Permanent erasure can be requested from the same settings area; after verification, operators remove the organization's records, uploaded files, and audit trail via a controlled offboarding process (<code>manage.py delete_tenant</code>).</p>
 
   <h2>Third-party processors</h2>
   <ul>
-    <li><strong>Email</strong> — transactional email (handoffs, digests, invitations, billing notices) is delivered through your configured email provider.</li>
+    <li><strong>Email</strong> — transactional email (handoffs, digests, invitations, billing notices) is delivered through your configured email provider (SMTP / ESP).</li>
     <li><strong>Payments</strong> — when the Stripe gateway is enabled, billing details are processed by Stripe; card numbers are never stored by Shift OS.</li>
+    <li><strong>Labor schedulers</strong> — when connected, Shift OS calls 7shifts, HotSchedules, Sling, and/or When I Work APIs with credentials you supply to sync a read-only “who’s on” roster. Employee data from those systems is stored as roster assignments until you disconnect the integration.</li>
+    <li><strong>SMS</strong> — when Twilio is configured (<code>SMS_BACKEND=twilio</code>), opt-in SMS alerts are sent via Twilio.</li>
+    <li><strong>Web Push</strong> — when VAPID keys are configured, browser push notifications are delivered through the subscription’s push service (FCM, Mozilla, Apple, or WNS).</li>
     <li><strong>AI summaries</strong> — if the Anthropic provider is enabled (<code>AI_PROVIDER=anthropic</code>), the end-of-shift snapshot (tasks, incidents, notes) is sent to Anthropic to generate a handoff briefing. With the default provider, no data leaves your deployment.</li>
     <li><strong>Error tracking</strong> — if Sentry is configured, diagnostic error data (without personal data by default) is sent to Sentry.</li>
   </ul>
+
+  <h2>Security</h2>
+  <p>Integration secrets are encrypted at rest. Webhook and labor API egress is restricted to public HTTPS destinations. Push subscription endpoints are allowlisted to known browser push hosts.</p>
+
+  <h2>Contact</h2>
+  <p>Privacy and erasure requests: use in-app Settings or email the address configured for your deployment’s operations contact.</p>
 </section>
 {% endblock %}

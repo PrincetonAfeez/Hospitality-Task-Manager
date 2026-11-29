@@ -12,9 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
-import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone as dt_timezone
 from typing import Protocol
@@ -97,16 +95,48 @@ class _HttpLaborGateway:
     provider: str = ""
     timeout: float = 15.0
 
-    def _get_json(self, url: str, *, headers: dict | None = None) -> dict | list:
-        req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    def _request_bytes(self, url: str, *, headers: dict | None = None) -> tuple[int, bytes]:
+        """GET with SSRF-safe egress (public IP pin, no redirect follow)."""
+        import http.client
+        import socket
+        import ssl
+
+        from .models import DomainError
+        from .webhooks import validate_webhook_url
+
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = resp.read()
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:500]
-            raise LaborError(f"{self.provider} HTTP {exc.code}: {detail}") from exc
-        except urllib.error.URLError as exc:
-            raise LaborError(f"{self.provider} unreachable: {exc.reason}") from exc
+            target = validate_webhook_url(url)
+        except DomainError as exc:
+            raise LaborError(f"{self.provider} blocked URL: {exc}") from exc
+
+        hdrs = {**(headers or {}), "Host": target.host}
+        sock = None
+        try:
+            sock = socket.create_connection((target.ip, target.port), timeout=self.timeout)
+            if target.scheme == "https":
+                context = ssl.create_default_context()
+                sock = context.wrap_socket(sock, server_hostname=target.host)
+            conn = http.client.HTTPConnection(target.host, target.port, timeout=self.timeout)
+            conn.sock = sock
+            sock = None
+            try:
+                conn.request("GET", target.path, headers=hdrs)
+                response = conn.getresponse()
+                body = response.read()
+                return response.status, body
+            finally:
+                conn.close()
+        except OSError as exc:
+            raise LaborError(f"{self.provider} unreachable: {exc}") from exc
+        finally:
+            if sock is not None:
+                sock.close()
+
+    def _get_json(self, url: str, *, headers: dict | None = None) -> dict | list:
+        status, body = self._request_bytes(url, headers=headers)
+        if status >= 400:
+            detail = body.decode("utf-8", errors="replace")[:500]
+            raise LaborError(f"{self.provider} HTTP {status}: {detail}")
         try:
             return json.loads(body.decode("utf-8"))
         except json.JSONDecodeError as exc:
@@ -180,13 +210,14 @@ class SevenShiftsGateway(_HttpLaborGateway):
 
 
 class HotSchedulesGateway(_HttpLaborGateway):
-    """HotSchedules schedule export (partner API base configurable)."""
+    """HotSchedules schedule export (API base from settings only — never tenant config)."""
 
     provider = "hotschedules"
 
     def fetch_on_duty(self, *, location, secrets: dict, config: dict, window_start, window_end):
         token = (secrets or {}).get("api_key") or (secrets or {}).get("access_token")
-        base = (config or {}).get("api_base") or getattr(
+        # Per-tenant ``api_base`` is ignored: it was an SSRF vector (INT1).
+        base = getattr(
             settings, "HOTSCHEDULES_API_BASE", "https://www.hotschedules.com/hs/api"
         )
         store_id = (config or {}).get("store_id") or (secrets or {}).get("store_id")
@@ -199,7 +230,7 @@ class HotSchedulesGateway(_HttpLaborGateway):
                 "endDate": window_end.date().isoformat(),
             }
         )
-        url = f"{base.rstrip('/')}/schedule?{params}"
+        url = f"{str(base).rstrip('/')}/schedule?{params}"
         data = self._get_json(
             url,
             headers={

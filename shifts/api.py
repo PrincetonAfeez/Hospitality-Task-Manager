@@ -868,8 +868,12 @@ class AnalyticsViewSet(viewsets.ViewSet):
         return Window.trailing()
 
     def list(self, request):
+        from .analytics import ROLLUP_SCORE_LIMIT
+
         window = self._window(request)
-        cards = rollup(scoped_locations(request), window=window)
+        # Same score-then-cap as /regions/ — avoid unbounded per-location work.
+        locations = list(scoped_locations(request)[:ROLLUP_SCORE_LIMIT])
+        cards = rollup(locations, window=window)
         return Response({"count": len(cards), "results": cards})
 
     def retrieve(self, request, pk=None):
@@ -1225,8 +1229,13 @@ class IntegrationViewSet(
         return Response(self.get_serializer(conn).data, status=status.HTTP_201_CREATED)
 
     def perform_destroy(self, instance):
-        require_tier(self.request.user, instance.location, CapabilityTier.MANAGER)
-        instance.delete()
+        from .services import disconnect_integration
+
+        disconnect_integration(
+            location=instance.location,
+            actor=self.request.user,
+            connection=instance,
+        )
 
     @extend_schema(
         request=LaborSyncSerializer,

@@ -11,14 +11,51 @@ import logging
 import urllib.error
 import urllib.parse
 import urllib.request
+from urllib.parse import urlparse
 
 from django.conf import settings
 
 logger = logging.getLogger(__name__)
 
+# Browser push services only — reject arbitrary endpoints (EMAIL2 SSRF).
+DEFAULT_PUSH_HOST_SUFFIXES = (
+    "fcm.googleapis.com",
+    "android.googleapis.com",
+    "push.services.mozilla.com",
+    "push.cdn.mozilla.net",
+    "push.apple.com",
+    "notify.windows.com",
+    "wns.windows.com",
+)
+
 
 class NotifyChannelError(Exception):
     pass
+
+
+def validate_push_endpoint(endpoint: str) -> str:
+    """Allowlist known Web Push hosts and reject private / non-HTTPS destinations."""
+    from .models import DomainError
+    from .webhooks import validate_webhook_url
+
+    endpoint = (endpoint or "").strip()
+    if not endpoint:
+        raise DomainError("Push endpoint is required.")
+    parsed = urlparse(endpoint)
+    if parsed.scheme != "https":
+        raise DomainError("Push endpoint must use https.")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise DomainError("Push endpoint has no host.")
+    suffixes = getattr(settings, "WEB_PUSH_ALLOWED_HOST_SUFFIXES", None) or DEFAULT_PUSH_HOST_SUFFIXES
+    allowed = tuple(s.lower().lstrip(".") for s in suffixes)
+    if not any(host == s or host.endswith("." + s) for s in allowed):
+        raise DomainError(f"Push endpoint host {host!r} is not an allowed push service.")
+    # Public-IP pin closes DNS-rebinding / metadata SSRF the same as webhooks.
+    # Skip live DNS in pytest so allowlist tests stay hermetic; production always pins.
+    if not getattr(settings, "RUNNING_TESTS", False):
+        validate_webhook_url(endpoint)
+    return endpoint
 
 
 def send_sms(*, to: str, body: str) -> bool:
@@ -41,6 +78,12 @@ def send_web_push(*, subscription: dict, title: str, body: str, url: str = "/") 
     """
     if not subscription:
         return False
+    endpoint = (subscription.get("endpoint") or "") if isinstance(subscription, dict) else ""
+    try:
+        validate_push_endpoint(endpoint)
+    except Exception as exc:  # DomainError or similar
+        logger.warning("Web push blocked unsafe endpoint: %s", exc)
+        return False
     private_key = getattr(settings, "WEB_PUSH_VAPID_PRIVATE_KEY", "")
     if not private_key:
         logger.info("WebPush[fake] title=%s body=%s", title, body[:120])
@@ -50,6 +93,15 @@ def send_web_push(*, subscription: dict, title: str, body: str, url: str = "/") 
     except ImportError:
         logger.warning("pywebpush not installed; skipping real web push")
         return False
+    # Re-pin immediately before egress to shrink DNS-rebinding window after allowlist.
+    if not getattr(settings, "RUNNING_TESTS", False):
+        from .webhooks import validate_webhook_url
+
+        try:
+            validate_webhook_url(endpoint)
+        except Exception as exc:  # DomainError
+            logger.warning("Web push blocked at send-time pin: %s", exc)
+            return False
     payload = json.dumps({"title": title, "body": body, "url": url})
     try:
         webpush(

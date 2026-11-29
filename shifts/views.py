@@ -1313,12 +1313,12 @@ def integrations_disconnect(
     request: HttpRequest, location_id: int, connection_id: int
 ) -> HttpResponse:
     from .models import IntegrationConnection
+    from .services import disconnect_integration
 
     location = get_object_or_404(accessible_locations(request.user), pk=location_id)
     require_tier(request.user, location, CapabilityTier.MANAGER)
     conn = get_object_or_404(IntegrationConnection, pk=connection_id, location=location)
-    provider = conn.provider
-    conn.delete()
+    provider = disconnect_integration(location=location, actor=request.user, connection=conn)
     messages.success(request, f"Disconnected {provider}.")
     return redirect("integrations_location", location_id=location.id)
 
@@ -1326,15 +1326,27 @@ def integrations_disconnect(
 @login_required
 @_guard_domain_errors
 def region_rollup(request: HttpRequest) -> HttpResponse:
-    """Multi-location compliance rollup for area managers / owners."""
-    locations = list(entitled_locations(request.user).order_by("name")[:50])
+    """Multi-location compliance rollup for area managers / owners.
+
+    Scores up to ROLLUP_SCORE_LIMIT entitled sites, then returns the worst
+    ROLLUP_RESULT_LIMIT by compliance (score-then-cap — not alphabetical truncation).
+    """
+    from .analytics import ROLLUP_RESULT_LIMIT, ROLLUP_SCORE_LIMIT
+
+    locations = list(entitled_locations(request.user)[:ROLLUP_SCORE_LIMIT])
     if not locations:
         return render(request, "shifts/no_access.html")
     cards = rollup(locations, window=Window.trailing(days=DEFAULT_WINDOW_DAYS))
     return render(
         request,
         "shifts/region_rollup.html",
-        {"cards": cards, "window_days": DEFAULT_WINDOW_DAYS, "locations": locations},
+        {
+            "cards": cards,
+            "window_days": DEFAULT_WINDOW_DAYS,
+            "locations": locations,
+            "rollup_cap": ROLLUP_RESULT_LIMIT,
+            "scored_locations": len(locations),
+        },
     )
 
 
@@ -1509,12 +1521,17 @@ def scorecard(request: HttpRequest, location_id: int) -> HttpResponse:
         days = max(1, min(int(request.GET.get("days", DEFAULT_WINDOW_DAYS)), 366))
     except ValueError:
         days = DEFAULT_WINDOW_DAYS
+    from .analytics import ROLLUP_SCORE_LIMIT
+
     window = Window.trailing(days=days)
     context = {
         "location": location,
         "days": days,
         "card": location_scorecard(location, window=window),
-        "rollup": rollup(entitled_locations(request.user), window=window),
+        "rollup": rollup(
+            list(entitled_locations(request.user)[:ROLLUP_SCORE_LIMIT]),
+            window=window,
+        ),
     }
     return render(request, "shifts/scorecard.html", context)
 
