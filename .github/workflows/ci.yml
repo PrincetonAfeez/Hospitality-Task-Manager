@@ -10,6 +10,8 @@ env:
   SECRET_KEY: ci-only-not-a-real-secret-plenty-long-and-varied-9f3Kq7xR2wZ1
   ALLOWED_HOSTS: shiftos.example.com
   EMAIL_HOST: smtp.example.com
+  # Non-default so the production webhook-secret guard passes under --deploy.
+  BILLING_WEBHOOK_SECRET: ci-only-billing-webhook-secret-not-real
 
 jobs:
   lint:
@@ -94,15 +96,47 @@ jobs:
       - run: pip install -r requirements-dev.txt
 
       # Production posture must hold on every commit, not just when someone
-      # remembers to check it.
+      # remembers to check it. Env matches ImproperlyConfigured boot guards
+      # (Postgres, Redis cache, Fernet, non-localhost Celery, billing).
       - name: Deploy checks (production settings)
         run: python manage.py check --deploy --fail-level WARNING
         env:
           DJANGO_ENV: production
           DEBUG: "False"
+          DATABASE_URL: postgres://ci:ci@db.internal:5432/shiftos
+          REDIS_CACHE_URL: redis://cache.internal:6379/1
+          CELERY_BROKER_URL: redis://broker.internal:6379/0
+          FIELD_ENCRYPTION_KEY: "zum2MY9p7zEHQKVRqx2qwAvVzUeOy4tHT9k4SAPq0S4="
+          PUBLIC_BASE_URL: https://shiftos.example.com
+          BILLING_ALLOW_FAKE: "1"
+          MEDIA_DURABLE: "1"
+
+      # Stripe boot guards must fail closed when keys are missing.
+      - name: Deploy checks (stripe gateway boot)
+        run: python manage.py check --deploy --fail-level WARNING
+        env:
+          DJANGO_ENV: production
+          DEBUG: "False"
+          DATABASE_URL: postgres://ci:ci@db.internal:5432/shiftos
+          REDIS_CACHE_URL: redis://cache.internal:6379/1
+          CELERY_BROKER_URL: redis://broker.internal:6379/0
+          FIELD_ENCRYPTION_KEY: "zum2MY9p7zEHQKVRqx2qwAvVzUeOy4tHT9k4SAPq0S4="
+          PUBLIC_BASE_URL: https://shiftos.example.com
+          BILLING_GATEWAY: stripe
+          STRIPE_SECRET_KEY: sk_test_ci_only_not_real
+          STRIPE_WEBHOOK_SECRET: whsec_ci_only_not_real
+          STRIPE_PRICE_ID: price_ci_only
+          MEDIA_DURABLE: "1"
 
       - name: Collectstatic (catches manifest/static wiring)
         run: python manage.py collectstatic --noinput
         env:
           DJANGO_ENV: production
           DEBUG: "False"
+          DATABASE_URL: postgres://ci:ci@db.internal:5432/shiftos
+          REDIS_CACHE_URL: redis://cache.internal:6379/1
+          CELERY_BROKER_URL: redis://broker.internal:6379/0
+          FIELD_ENCRYPTION_KEY: "zum2MY9p7zEHQKVRqx2qwAvVzUeOy4tHT9k4SAPq0S4="
+          PUBLIC_BASE_URL: https://shiftos.example.com
+          BILLING_ALLOW_FAKE: "1"
+          MEDIA_DURABLE: "1"
