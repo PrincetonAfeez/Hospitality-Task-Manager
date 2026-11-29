@@ -505,6 +505,10 @@ class HandoffFlowTests(TestCase):
 
     def test_freezing_is_reachable_over_http(self):
         """The dashboard linked with <a href>, but freeze only ran on POST."""
+        from shifts.enums import ShiftState
+
+        self.t.shift.state = ShiftState.CLOSED
+        self.t.shift.save(update_fields=["state"])
         client = login("mgr@x.com")
         response = client.post(f"/shifts/{self.t.shift.id}/handoff/freeze/", {})
         self.assertEqual(response.status_code, 302)
