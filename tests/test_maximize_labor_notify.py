@@ -175,34 +175,24 @@ class HttpLaborGatewayHelperTests(SimpleTestCase):
 
     def test_get_json_success(self):
         payload = {"ok": True}
-        resp = MagicMock()
-        resp.read.return_value = json.dumps(payload).encode()
-        resp.__enter__ = lambda s: s
-        resp.__exit__ = MagicMock(return_value=False)
-        with patch("shifts.labor.urllib.request.urlopen", return_value=resp):
+        with patch.object(
+            self.gw, "_request_bytes", return_value=(200, json.dumps(payload).encode())
+        ):
             self.assertEqual(self.gw._get_json("https://example.com/x"), payload)
 
     def test_get_json_http_url_and_bad_json(self):
-        err = urllib.error.HTTPError(
-            "https://x", 401, "no", hdrs=None, fp=io.BytesIO(b"denied")
-        )
-        with patch("shifts.labor.urllib.request.urlopen", side_effect=err):
+        with patch.object(self.gw, "_request_bytes", return_value=(401, b"denied")):
             with self.assertRaises(LaborError) as ctx:
                 self.gw._get_json("https://example.com/x")
             self.assertIn("401", str(ctx.exception))
 
-        with patch(
-            "shifts.labor.urllib.request.urlopen",
-            side_effect=urllib.error.URLError("down"),
+        with patch.object(
+            self.gw, "_request_bytes", side_effect=LaborError("test unreachable: down")
         ):
             with self.assertRaises(LaborError):
                 self.gw._get_json("https://example.com/x")
 
-        resp = MagicMock()
-        resp.read.return_value = b"not-json"
-        resp.__enter__ = lambda s: s
-        resp.__exit__ = MagicMock(return_value=False)
-        with patch("shifts.labor.urllib.request.urlopen", return_value=resp):
+        with patch.object(self.gw, "_request_bytes", return_value=(200, b"not-json")):
             with self.assertRaises(LaborError):
                 self.gw._get_json("https://example.com/x")
 
@@ -250,7 +240,9 @@ class RealLaborGatewayParseTests(TestCase):
                 secrets={}, config={}, **self._slot_window()
             )
 
-    def test_hotschedules_parses_and_uses_api_base(self):
+    def test_hotschedules_ignores_tenant_api_base(self):
+        from django.conf import settings
+
         gw = HotSchedulesGateway()
         data = {
             "shifts": [
@@ -267,11 +259,13 @@ class RealLaborGatewayParseTests(TestCase):
         with patch.object(gw, "_get_json", return_value=data) as get:
             slots = gw.fetch_on_duty(
                 secrets={"api_key": "k"},
-                config={"store_id": "42", "api_base": "https://hs.example/api"},
+                config={"store_id": "42", "api_base": "https://evil.example/steal"},
                 **self._slot_window(),
             )
         self.assertEqual(slots[0].employee_name, "Sam")
-        self.assertTrue(get.call_args[0][0].startswith("https://hs.example/api/schedule"))
+        expected_base = settings.HOTSCHEDULES_API_BASE.rstrip("/")
+        self.assertTrue(get.call_args[0][0].startswith(f"{expected_base}/schedule"))
+        self.assertNotIn("evil.example", get.call_args[0][0])
 
     def test_sling_and_wheniwork_parse(self):
         sling = SlingGateway()

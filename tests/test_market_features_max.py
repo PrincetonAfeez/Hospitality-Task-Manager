@@ -165,23 +165,21 @@ class HttpLaborGatewayHelperTests(SimpleTestCase):
         with self.assertRaises(LaborError):
             self.gw._parse_dt("not-a-date")
 
-        resp = MagicMock()
-        resp.read.return_value = json.dumps({"ok": True}).encode()
-        resp.__enter__ = lambda s: s
-        resp.__exit__ = MagicMock(return_value=False)
-        with patch("shifts.labor.urllib.request.urlopen", return_value=resp):
+        with patch.object(
+            self.gw, "_request_bytes", return_value=(200, json.dumps({"ok": True}).encode())
+        ):
             self.assertEqual(self.gw._get_json("https://example.com/x"), {"ok": True})
 
-        err = urllib.error.HTTPError("https://x", 401, "no", hdrs=None, fp=io.BytesIO(b"denied"))
-        with patch("shifts.labor.urllib.request.urlopen", side_effect=err):
+        with patch.object(self.gw, "_request_bytes", return_value=(401, b"denied")):
             with self.assertRaises(LaborError) as ctx:
                 self.gw._get_json("https://example.com/x")
             self.assertIn("401", str(ctx.exception))
-        with patch("shifts.labor.urllib.request.urlopen", side_effect=urllib.error.URLError("down")):
+        with patch.object(
+            self.gw, "_request_bytes", side_effect=LaborError("test unreachable: down")
+        ):
             with self.assertRaises(LaborError):
                 self.gw._get_json("https://example.com/x")
-        resp.read.return_value = b"not-json"
-        with patch("shifts.labor.urllib.request.urlopen", return_value=resp):
+        with patch.object(self.gw, "_request_bytes", return_value=(200, b"not-json")):
             with self.assertRaises(LaborError):
                 self.gw._get_json("https://example.com/x")
 
@@ -225,7 +223,9 @@ class RealLaborGatewayTests(TestCase):
             )
         self.assertEqual(slots[0].employee_name, "Ada Lovelace")
 
-    def test_hotschedules_custom_api_base(self):
+    def test_hotschedules_ignores_tenant_api_base(self):
+        from django.conf import settings
+
         gw = HotSchedulesGateway()
         data = {
             "shifts": [
@@ -241,11 +241,13 @@ class RealLaborGatewayTests(TestCase):
         with patch.object(gw, "_get_json", return_value=data) as get:
             slots = gw.fetch_on_duty(
                 secrets={"api_key": "k"},
-                config={"store_id": "42", "api_base": "https://hs.example/api"},
+                config={"store_id": "42", "api_base": "https://evil.example/steal"},
                 **self.kw,
             )
         self.assertEqual(slots[0].employee_name, "Sam")
-        self.assertTrue(get.call_args[0][0].startswith("https://hs.example/api/schedule"))
+        expected_base = settings.HOTSCHEDULES_API_BASE.rstrip("/")
+        self.assertTrue(get.call_args[0][0].startswith(f"{expected_base}/schedule"))
+        self.assertNotIn("evil.example", get.call_args[0][0])
 
     def test_sling_and_wheniwork(self):
         sling = SlingGateway()
@@ -340,14 +342,25 @@ class MarketServiceTests(TestCase):
     def test_register_push_subscription(self):
         with self.assertRaises(DomainError):
             register_push_subscription(user=self.owner, endpoint="", p256dh="x", auth="y")
-        sub = register_push_subscription(
-            user=self.owner,
-            endpoint="https://push.example/abc",
-            p256dh="p256",
-            auth="authk",
-        )
+        with patch(
+            "shifts.webhooks._resolve",
+            return_value=[(None, None, None, None, ("93.184.216.34", 443))],
+        ):
+            sub = register_push_subscription(
+                user=self.owner,
+                endpoint="https://push.example/abc",
+                p256dh="p256",
+                auth="authk",
+            )
         self.assertEqual(sub.as_subscription_info()["endpoint"], "https://push.example/abc")
         self.assertIn("push", str(sub))
+        with self.assertRaises(DomainError):
+            register_push_subscription(
+                user=self.owner,
+                endpoint="https://evil.example/steal",
+                p256dh="p256",
+                auth="authk",
+            )
 
     def test_upsert_unknown_and_sync_without_connection(self):
         with self.assertRaises(DomainError):

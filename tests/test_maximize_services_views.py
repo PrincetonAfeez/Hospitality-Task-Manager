@@ -74,22 +74,26 @@ class MarketServiceTests(TestCase):
     def test_register_push_and_str(self):
         with self.assertRaises(DomainError):
             register_push_subscription(user=self.owner, endpoint="", p256dh="x", auth="y")
-        sub = register_push_subscription(
-            user=self.owner,
-            endpoint="https://push.example/abc",
-            p256dh="p256",
-            auth="authk",
-            user_agent="TestAgent",
-        )
-        self.assertIn("endpoint", sub.as_subscription_info())
-        self.assertIn("push", str(sub))
-        # re-register same endpoint updates
-        sub2 = register_push_subscription(
-            user=self.owner,
-            endpoint="https://push.example/abc",
-            p256dh="p256b",
-            auth="auth2",
-        )
+        with patch(
+            "shifts.webhooks._resolve",
+            return_value=[(None, None, None, None, ("93.184.216.34", 443))],
+        ):
+            sub = register_push_subscription(
+                user=self.owner,
+                endpoint="https://push.example/abc",
+                p256dh="p256",
+                auth="authk",
+                user_agent="TestAgent",
+            )
+            self.assertIn("endpoint", sub.as_subscription_info())
+            self.assertIn("push", str(sub))
+            # re-register same endpoint updates
+            sub2 = register_push_subscription(
+                user=self.owner,
+                endpoint="https://push.example/abc",
+                p256dh="p256b",
+                auth="auth2",
+            )
         self.assertEqual(sub.pk, sub2.pk)
         self.assertEqual(PushSubscription.objects.filter(user=self.owner).count(), 1)
 
