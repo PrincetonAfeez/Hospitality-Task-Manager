@@ -22,6 +22,11 @@
     <div class="bar-actions">
       {% if user.is_authenticated %}
         <span class="sync-state" id="sync-state">Online</span>
+        <a class="icon-button" href="{% url 'setup' %}" title="Setup" aria-label="Setup">🚀</a>
+        <a class="icon-button" href="{% url 'team' %}" title="Team" aria-label="Team">👥</a>
+        <a class="icon-button" href="{% url 'integrations' %}" title="Integrations" aria-label="Integrations">⧉</a>
+        <a class="icon-button" href="{% url 'region_rollup' %}" title="Region rollup" aria-label="Region rollup">▣</a>
+        <a class="icon-button" href="{% url 'notification_settings' %}" title="Notification settings" aria-label="Notification settings">🔔</a>
         <form method="post" action="{% url 'logout' %}">
           {% csrf_token %}
           <button class="icon-button" title="Log out" aria-label="Log out">⎋</button>
@@ -29,6 +34,13 @@
       {% endif %}
     </div>
   </header>
+  <div id="install-banner" class="install-banner" role="status">
+    <span>Install Shift OS for faster floor access.</span>
+    <span>
+      <button type="button" id="install-app" class="primary">Install</button>
+      <button type="button" id="install-dismiss" class="linklike">Not now</button>
+    </span>
+  </div>
   {% if messages %}
     <div class="messages" role="status">
       {% for message in messages %}

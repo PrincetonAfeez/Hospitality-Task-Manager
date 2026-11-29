@@ -4,6 +4,21 @@
       <p class="eyebrow">{{ task.get_phase_display }}{% if task.due_at %} · due {{ task.due_at|time:"g:i A" }}{% endif %}</p>
       <h3>{{ task.title }}</h3>
       {% if task.description %}<p class="subtle">{{ task.description }}</p>{% endif %}
+      {% if task.template_item_id %}
+        {% with resources=task.template_item.resources.all %}
+          {% if resources %}
+            <p class="subtle how-to">How-to:
+              {% for resource in resources %}{% if resource.is_active %}
+                {% if resource.kind == "text" %}
+                  <details class="how-to-sop"><summary>{{ resource.title }}</summary><p>{{ resource.body|linebreaksbr }}</p></details>
+                {% else %}
+                  <a href="{{ resource.href }}" target="_blank" rel="noopener">{{ resource.title }}</a>
+                {% endif %}
+              {% endif %}{% endfor %}
+            </p>
+          {% endif %}
+        {% endwith %}
+      {% endif %}
       <div class="chips">
         <span>{{ task.get_state_display }}</span>
         {% if task.evidence_kinds %}<span>Evidence</span>{% endif %}

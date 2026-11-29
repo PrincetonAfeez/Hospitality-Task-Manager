@@ -1,28 +1,39 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from functools import wraps
 
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth.views import LoginView, PasswordResetConfirmView, PasswordResetView
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.http import Http404, HttpRequest, HttpResponse
+from django.http import Http404, HttpRequest, HttpResponse, JsonResponse
 from django.utils import timezone
+from django.utils.decorators import method_decorator
 from django.shortcuts import get_object_or_404, redirect, render
 from django.templatetags.static import static
+from django.urls import reverse
+from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_POST
 
 from .analytics import DEFAULT_WINDOW_DAYS, Window, location_scorecard, rollup
+from .ratelimit import rate_limit
 from .enums import SHIFT_TRANSITIONS, CapabilityTier, EvidenceKind
 from .forms import (
+    AcceptInviteForm,
     CorrectiveActionForm,
     EightySixForm,
     EvidenceForm,
     IncidentForm,
+    InviteForm,
+    LaborIntegrationForm,
     ManagerLogForm,
+    NotificationPreferenceForm,
     ReasonForm,
     ShiftActionForm,
+    SimulatedCardForm,
 )
 from .enums import RolloutScope
 from .models import (
@@ -37,6 +48,7 @@ from .models import (
     TaskInstance,
     TemplateRollout,
 )
+from .entitlement import SubscriptionBlocked, entitled_locations
 from .policies import (
     InsufficientTier,
     NotAMember,
@@ -67,6 +79,35 @@ from .services import (
     verify_corrective_action,
     verify_task,
 )
+
+logger = logging.getLogger(__name__)
+
+
+class RateLimitedLoginView(LoginView):
+    """Django's login view with brute-force rate limiting on the POST."""
+
+    template_name = "shifts/login.html"
+
+    @method_decorator(rate_limit("login", limit=10, window=300))
+    def post(self, request, *args, **kwargs):
+        return super().post(request, *args, **kwargs)
+
+
+class RateLimitedPasswordResetView(PasswordResetView):
+    """Password-reset request form with the same IP throttle as login."""
+
+    @method_decorator(rate_limit("password_reset", limit=5, window=300))
+    def post(self, request, *args, **kwargs):
+        return super().post(request, *args, **kwargs)
+
+
+class RateLimitedPasswordResetConfirmView(PasswordResetConfirmView):
+    """Throttle reset-confirm POSTs to slow token-guessing against a uid."""
+
+    @method_decorator(rate_limit("password_reset_confirm", limit=20, window=300))
+    def post(self, request, *args, **kwargs):
+        return super().post(request, *args, **kwargs)
+
 
 #: Minimum tier per shift action. Anything absent from SHIFT_TRANSITIONS is not
 #: dispatchable at all; anything absent here defaults to MANAGER rather than
@@ -105,6 +146,28 @@ def _guard_domain_errors(view_func):
     def wrapped(request: HttpRequest, *args, **kwargs):
         try:
             return view_func(request, *args, **kwargs)
+        except SubscriptionBlocked as exc:
+            messages.warning(request, str(exc) or "Subscription inactive.")
+            from .entitlement import subscription_for
+
+            org = getattr(exc, "organization", None)
+            location = None
+            location_id = getattr(request, "shift_os_location_id", None)
+            if location_id:
+                location = Location.objects.filter(pk=location_id).select_related("organization").first()
+                if org is None and location is not None:
+                    org = location.organization
+            is_owner = bool(org and _user_owns_organization(request.user, org))
+            return render(
+                request,
+                "shifts/paywall.html",
+                {
+                    "location": location,
+                    "organization": org,
+                    "subscription": subscription_for(org) if org else None,
+                    "is_owner": is_owner,
+                },
+            )
         except (Location.DoesNotExist, NotAMember) as exc:
             # 404 rather than 403: a non-member must not learn the tenant exists.
             raise Http404 from exc
@@ -151,13 +214,538 @@ def _dashboard_response(request: HttpRequest, context) -> HttpResponse:
     return render(request, template, context)
 
 
+@rate_limit("signup", limit=5, window=3600)
+def signup(request: HttpRequest) -> HttpResponse:
+    """Public self-serve onboarding: stand up a restaurant and sign the owner in."""
+    from django.contrib.auth import login
+
+    from .forms import SignupForm
+    from .services import signup_restaurant
+
+    if request.user.is_authenticated:
+        return redirect("shift_dashboard")
+    form = SignupForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        try:
+            owner, _org, _location = signup_restaurant(
+                email=form.cleaned_data["email"],
+                password=form.cleaned_data["password"],
+                restaurant_name=form.cleaned_data["restaurant_name"],
+                timezone_name=form.cleaned_data["timezone_name"],
+                owner_name=form.cleaned_data.get("owner_name", ""),
+                industry_pack=form.cleaned_data.get("industry_pack") or "default",
+            )
+        except DomainError as exc:
+            form.add_error(None, str(exc))
+        else:
+            login(request, owner)
+            messages.success(request, "Welcome! Your free trial has started.")
+            return redirect("shift_dashboard")
+    return render(
+        request, "shifts/signup.html",
+        {"form": form, "trial_days": settings.BILLING_TRIAL_DAYS},
+    )
+
+
+def terms(request: HttpRequest) -> HttpResponse:
+    """Public terms of service page (referenced from signup)."""
+    return render(request, "shifts/terms.html")
+
+
+def privacy(request: HttpRequest) -> HttpResponse:
+    """Public privacy policy, including the third-party data-processor disclosure."""
+    return render(request, "shifts/privacy.html")
+
+
+def healthz(request: HttpRequest) -> HttpResponse:
+    """Liveness: the process is up and can serve. No dependencies touched, so a
+    slow database never fails the liveness probe and triggers a needless restart."""
+    return HttpResponse("ok", content_type="text/plain")
+
+
+def readyz(request: HttpRequest) -> JsonResponse:
+    """Readiness: can we actually serve traffic? Checks the database round-trip.
+    503 (not 200) when a dependency is down so a load balancer stops routing."""
+    from django.db import connection
+
+    checks = {}
+    ok = True
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
+        checks["database"] = "ok"
+    except Exception as exc:  # noqa: BLE001 - report, don't raise, on a probe
+        checks["database"] = f"error: {exc.__class__.__name__}"
+        ok = False
+    return JsonResponse({"status": "ok" if ok else "error", "checks": checks},
+                        status=200 if ok else 503)
+
+
+@login_required
+@_guard_domain_errors
+def tenant_export(request: HttpRequest) -> HttpResponse:
+    """Owner-only GDPR/CCPA data-portability download of the org's records."""
+    from django.core.serializers.json import DjangoJSONEncoder
+
+    from .services import export_tenant
+
+    org = _resolve_owned_organization(request)
+    if org is None:
+        raise Http404
+    response = JsonResponse(export_tenant(org), encoder=DjangoJSONEncoder, json_dumps_params={"indent": 2})
+    response["Content-Disposition"] = f'attachment; filename="shiftos-export-{org.id}.json"'
+    return response
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def tenant_erase_request(request: HttpRequest) -> HttpResponse:
+    """Owner-initiated erasure request (hard delete is CLI-only)."""
+    from .services import request_tenant_erasure
+
+    org = _resolve_owned_organization(request)
+    if org is None:
+        raise Http404
+    request_tenant_erasure(
+        org, actor=request.user, reason=(request.POST.get("reason") or "").strip()
+    )
+    messages.success(
+        request,
+        "Erasure request submitted. We will permanently delete this organization's "
+        "data after verification.",
+    )
+    return redirect("billing")
+
+
+@login_required
+@_guard_domain_errors
+def evidence_file(request: HttpRequest, evidence_id: int) -> HttpResponse:
+    """Serve an evidence photo through an access-controlled path.
+
+    Evidence is customer content; it must never be reachable from a public media
+    mount. Only a member of the evidence's location may fetch it, and the bytes
+    are streamed from storage rather than exposing ``file.url``."""
+    from django.http import FileResponse
+
+    from .models import EvidenceArtifact
+
+    artifact = get_object_or_404(
+        EvidenceArtifact.objects.select_related("location"), pk=evidence_id
+    )
+    require_member(request.user, artifact.location)  # NotAMember -> 404 via guard
+    if not artifact.file:
+        raise Http404
+    return FileResponse(
+        artifact.file.open("rb"),
+        content_type=artifact.content_type or "application/octet-stream",
+    )
+
+
+def _resolve_invite_token(request: HttpRequest, token: str) -> str | None:
+    """Build a full ``prefix.secret`` from path + body/query.
+
+    Path carries only the opaque prefix (so access logs do not store the
+    secret). Legacy links that still embed ``prefix.secret`` in the path keep
+    working. Fresh emails put the secret in ``?k=`` (GET form populate) or the
+    POST body field ``k``.
+    """
+    if "." in token:
+        return token
+    secret = (request.POST.get("k") or request.GET.get("k") or "").strip()
+    if not secret:
+        return None
+    return f"{token}.{secret}"
+
+
+@rate_limit("invite_accept", limit=20, window=3600)
+def accept_invite(request: HttpRequest, token: str) -> HttpResponse:
+    """Public invitation-acceptance flow. New users set a password here; an
+    existing user must prove control of the invited email (authenticated
+    session) before membership is attached."""
+    from django.contrib.auth import get_user_model, login
+    from django.urls import reverse
+
+    from .models import Invitation
+    from .services import accept_invitation
+
+    raw = _resolve_invite_token(request, token)
+    invitation = Invitation.lookup_raw(raw) if raw else None
+    if invitation is None and "." not in token and request.method == "GET":
+        # Prefix-only GET without secret: show invalid rather than leaking
+        # whether the prefix exists.
+        pending = Invitation.objects.filter(token_prefix=token).first()
+        if pending is not None and pending.is_pending and not request.GET.get("k"):
+            return render(
+                request,
+                "shifts/accept_invite.html",
+                {"invalid": True, "need_secret": True},
+                status=400,
+            )
+    if invitation is None or not invitation.is_pending:
+        return render(request, "shifts/accept_invite.html", {"invalid": True}, status=410)
+
+    existing = get_user_model().objects.filter(email__iexact=invitation.email).exists()
+    form = AcceptInviteForm(request.POST or None)
+    prefix = invitation.token_prefix
+    secret = raw.partition(".")[2] if raw and "." in raw else ""
+
+    if existing and request.method == "POST":
+        user = request.user
+        if not user.is_authenticated:
+            messages.info(request, "Sign in with the invited email to accept this invitation.")
+            return redirect(f"{reverse('login')}?next={request.get_full_path()}")
+        if (user.email or "").lower() != invitation.email.lower():
+            form = AcceptInviteForm()
+            form.add_error(
+                None,
+                "Sign in as the invited email address to accept this invitation.",
+            )
+            return render(
+                request,
+                "shifts/accept_invite.html",
+                {
+                    "invitation": invitation,
+                    "existing": existing,
+                    "form": form,
+                    "invite_prefix": prefix,
+                    "invite_secret": secret,
+                },
+                status=403,
+            )
+
+    if request.method == "POST" and (existing or form.is_valid()):
+        try:
+            user = accept_invitation(
+                token=raw,
+                password="" if existing else form.cleaned_data["password"],
+                name="" if existing else form.cleaned_data.get("name", ""),
+            )
+        except DomainError as exc:
+            form.add_error(None, str(exc))
+        else:
+            login(request, user)
+            messages.success(request, f"You've joined {invitation.location.name}.")
+            return redirect("shift_dashboard")
+    return render(
+        request,
+        "shifts/accept_invite.html",
+        {
+            "invitation": invitation,
+            "existing": existing,
+            "form": form,
+            "invite_prefix": prefix,
+            "invite_secret": secret,
+        },
+    )
+
+
+def _owned_organizations(user):
+    """Organizations the user owns via location or org membership.
+
+    Region/SUPPORT grants do not confer org-owner powers (billing, GDPR export,
+    erasure) — those stay limited to explicit OWNER memberships.
+    """
+    from .models import Organization, OrganizationMembership
+
+    org_ids: set[int] = set(
+        Location.objects.filter(
+            memberships__user=user,
+            memberships__is_active=True,
+            memberships__capability_tier__gte=CapabilityTier.OWNER,
+        ).values_list("organization_id", flat=True)
+    )
+    org_ids.update(
+        OrganizationMembership.objects.filter(
+            user=user, is_active=True, capability_tier__gte=CapabilityTier.OWNER
+        ).values_list("organization_id", flat=True)
+    )
+    if not org_ids:
+        return []
+    return list(Organization.objects.filter(pk__in=org_ids).order_by("name"))
+
+
+def _user_owns_organization(user, organization) -> bool:
+    if organization is None:
+        return False
+    return any(o.pk == organization.pk for o in _owned_organizations(user))
+
+
+def _owned_organization(user, organization_id=None):
+    """Resolve a single owned organization, or None if ambiguous/missing.
+
+    When ``organization_id`` is given, return that org only if the user owns it.
+    When omitted, return the sole owned org, or None if the user owns zero or
+    more than one (callers must force an explicit pick).
+    """
+    orgs = _owned_organizations(user)
+    if organization_id is not None:
+        try:
+            wanted = int(organization_id)
+        except (TypeError, ValueError):
+            return None
+        for org in orgs:
+            if org.pk == wanted:
+                return org
+        return None
+    if len(orgs) == 1:
+        return orgs[0]
+    return None
+
+
+def _resolve_owned_organization(request):
+    """Pick the owned org from query/POST, or the sole ownership."""
+    raw = request.POST.get("organization_id") or request.GET.get("organization")
+    return _owned_organization(request.user, organization_id=raw or None)
+
+
+@login_required
+@_guard_domain_errors
+def billing(request: HttpRequest) -> HttpResponse:
+    from .billing import uses_fake_gateway
+    from .models import Plan
+    from .services import (
+        available_plans,
+        billable_seats,
+        subscription_amount_cents,
+        subscription_for,
+    )
+
+    owned = _owned_organizations(request.user)
+    if not owned:
+        raise Http404
+    org = _resolve_owned_organization(request)
+    if org is None and len(owned) > 1:
+        return render(
+            request,
+            "shifts/billing.html",
+            {
+                "organizations": owned,
+                "organization": None,
+                "subscription": None,
+                "plans": available_plans(),
+                "billing_uses_fake": uses_fake_gateway(),
+                "price_display": settings.BILLING_PRICE_DISPLAY,
+            },
+        )
+    if org is None:
+        org = owned[0]
+    subscription = subscription_for(org)
+    current_plan = subscription.plan_detail() if subscription else None
+    if current_plan is None:
+        current_plan = Plan.objects.filter(code="pro", is_active=True).first()
+    price_display = (
+        current_plan.base_price_display
+        if current_plan is not None
+        else settings.BILLING_PRICE_DISPLAY
+    )
+    context = {
+        "organization": org,
+        "organizations": owned,
+        "subscription": subscription,
+        "price_display": price_display,
+        "plans": available_plans(),
+        "billing_uses_fake": uses_fake_gateway(),
+    }
+    if subscription is not None:
+        amount_cents = subscription_amount_cents(subscription)
+        context.update(
+            {
+                "seats": billable_seats(org),
+                "amount_display": f"${amount_cents / 100:.2f}",
+                "current_plan": subscription.plan_detail(),
+                "invoices": subscription.invoices.all()[:10],
+            }
+        )
+    return render(request, "shifts/billing.html", context)
+
+
+@login_required
+@_guard_domain_errors
+@rate_limit("payment", limit=15, window=3600)
+def billing_payment(request: HttpRequest) -> HttpResponse:
+    """Simulated card entry that collects payment and activates immediately.
+
+    FakeGateway only — Stripe collects via hosted Checkout.
+    """
+    from .billing import BillingError, uses_fake_gateway
+    from .services import pay_now, start_subscription_trial, subscription_for
+
+    if not uses_fake_gateway():
+        return redirect("billing_checkout")
+
+    org = _resolve_owned_organization(request)
+    if org is None:
+        raise Http404
+    subscription = subscription_for(org) or start_subscription_trial(
+        org, email=request.user.email or request.user.username, actor=request.user
+    )
+    form = SimulatedCardForm(request.POST or None)
+    billing_url = f"{reverse('billing')}?organization={org.pk}"
+    payment_url = f"{reverse('billing_payment')}?organization={org.pk}"
+    if request.method == "POST" and form.is_valid():
+        try:
+            invoice = pay_now(
+                subscription, card_number=form.cleaned_data["card_number"], actor=request.user
+            )
+        except BillingError as exc:
+            form.add_error("card_number", str(exc))
+        else:
+            from .enums import InvoiceStatus
+
+            if invoice is not None and invoice.status == InvoiceStatus.PAID:
+                messages.success(request, "Payment received. Subscription active.")
+                return redirect(billing_url)
+            reason = (
+                invoice.payments.first().failure_reason
+                if invoice is not None and invoice.payments.exists()
+                else ""
+            )
+            messages.error(request, f"Card declined ({reason.replace('_', ' ')}). Try another card.")
+            return redirect(payment_url)
+    return render(
+        request,
+        "shifts/billing_payment.html",
+        {
+            "organization": org,
+            "subscription": subscription,
+            "form": form,
+            "price_display": settings.BILLING_PRICE_DISPLAY,
+        },
+    )
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def billing_change_plan(request: HttpRequest) -> HttpResponse:
+    from .services import change_plan, subscription_for
+
+    org = _resolve_owned_organization(request)
+    subscription = subscription_for(org) if org else None
+    if subscription is None:
+        raise Http404
+    change_plan(subscription, plan_code=request.POST.get("plan_code", ""), actor=request.user)
+    messages.success(request, "Plan updated.")
+    return redirect(f"{reverse('billing')}?organization={org.pk}")
+
+
+@login_required
+@_guard_domain_errors
+def billing_checkout(request: HttpRequest) -> HttpResponse:
+    """Start hosted checkout (Stripe) or the fake success URL.
+
+    Accepts GET so the billing CTA can link here when the PAN form is disabled.
+    """
+    from .services import create_billing_checkout, start_subscription_trial, subscription_for
+
+    org = _resolve_owned_organization(request)
+    if org is None:
+        raise Http404
+    sub = subscription_for(org) or start_subscription_trial(
+        org, email=request.user.email or f"{request.user.username}", actor=request.user
+    )
+    success = f"{reverse('billing_success')}?organization={org.pk}"
+    cancel = f"{reverse('billing')}?organization={org.pk}"
+    url = create_billing_checkout(
+        sub,
+        success_url=request.build_absolute_uri(success),
+        cancel_url=request.build_absolute_uri(cancel),
+    )
+    return redirect(url)
+
+
+@login_required
+@_guard_domain_errors
+def billing_success(request: HttpRequest) -> HttpResponse:
+    from .billing import uses_fake_gateway
+    from .services import activate_subscription, subscription_for
+
+    org = _resolve_owned_organization(request)
+    sub = subscription_for(org) if org else None
+    if sub is not None and uses_fake_gateway():
+        # Fake gateway has no async webhook; activate on return. Stripe
+        # activation is webhook-only — never trust the success redirect alone.
+        activate_subscription(sub, actor=request.user)
+        messages.success(request, "Subscription active. Thank you!")
+    elif sub is not None:
+        messages.success(
+            request,
+            "Thanks — payment is confirming. Access unlocks once the provider confirms.",
+        )
+    if org is not None:
+        return redirect(f"{reverse('billing')}?organization={org.pk}")
+    return redirect("billing")
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def billing_cancel(request: HttpRequest) -> HttpResponse:
+    from .services import cancel_subscription, subscription_for
+
+    org = _resolve_owned_organization(request)
+    sub = subscription_for(org) if org else None
+    if sub is not None:
+        cancel_subscription(sub, actor=request.user)
+        messages.info(request, "Subscription canceled.")
+    if org is not None:
+        return redirect(f"{reverse('billing')}?organization={org.pk}")
+    return redirect("billing")
+
+
+@csrf_exempt
+@require_POST
+@rate_limit("billing_webhook", limit=120, window=60, methods=("POST",))
+def billing_webhook(request: HttpRequest) -> HttpResponse:
+    """Receive gateway (Stripe/Fake) events. Public, signature-verified."""
+    from .billing import BillingError, get_gateway
+    from .services import apply_billing_event
+
+    max_bytes = int(getattr(settings, "BILLING_WEBHOOK_MAX_BYTES", 262_144))
+    if len(request.body) > max_bytes:
+        return HttpResponse("Payload too large.", status=413)
+    try:
+        event = get_gateway().parse_webhook(
+            body=request.body, signature=request.headers.get("X-Signature", "")
+            or request.META.get("HTTP_STRIPE_SIGNATURE", ""),
+        )
+        record = apply_billing_event(event)
+    except BillingError as exc:
+        return HttpResponse(str(exc), status=400)
+    # Unresolved status-changing events must not be ACKed — Stripe will not
+    # redeliver after HTTP 200, which permanently drops the update.
+    if record is not None and not getattr(record, "processed", True):
+        return HttpResponse("Event not yet applicable; retry.", status=503)
+    return HttpResponse(status=200)
+
+
 @login_required
 @_guard_domain_errors
 def shift_dashboard(request: HttpRequest, location_id=None) -> HttpResponse:
+    from .services import subscription_for
+
     location = _active_location(request.user, location_id)
     if location is None:
         return render(request, "shifts/no_access.html")
-    require_member(request.user, location)
+    try:
+        require_member(request.user, location)
+    except SubscriptionBlocked:
+        subscription = subscription_for(location.organization)
+        return render(
+            request,
+            "shifts/paywall.html",
+            {
+                "location": location,
+                "organization": location.organization,
+                "subscription": subscription,
+                "is_owner": _user_owns_organization(request.user, location.organization),
+            },
+        )
+    from .services import covers_snapshot_for, on_duty_for
+
+    subscription = subscription_for(location.organization)
     shift = current_shift_for(location)
     if shift is None:
         return render(request, "shifts/empty_state.html", {"location": location})
@@ -170,6 +758,9 @@ def shift_dashboard(request: HttpRequest, location_id=None) -> HttpResponse:
             "evidence_form": EvidenceForm(initial={"kind": EvidenceKind.TEXT}),
             "corrective_action_form": CorrectiveActionForm(),
             "shift_transitions": SHIFT_TRANSITIONS,
+            "subscription": subscription,
+            "on_duty": on_duty_for(location),
+            "covers": covers_snapshot_for(location),
         }
     )
     return _dashboard_response(request, context)
@@ -347,11 +938,25 @@ def create_incident(request: HttpRequest, shift_id: int) -> HttpResponse:
 @login_required
 @_guard_domain_errors
 def handoff_preview(request: HttpRequest, shift_id: int) -> HttpResponse:
+    from .models import IntegrationConnection
+
     shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
     _remember_location(request, shift)
     require_tier(request.user, shift.location, CapabilityTier.MANAGER)
     packet = getattr(shift, "handoff_packet", None)
-    return render(request, "shifts/handoff.html", {"shift": shift, "packet": packet})
+    integration = IntegrationConnection.objects.filter(
+        location=shift.location, provider="webhook"
+    ).first()
+    webhook_url = (integration.config or {}).get("url", "") if integration else ""
+    return render(
+        request,
+        "shifts/handoff.html",
+        {
+            "shift": shift,
+            "packet": packet,
+            "webhook_integration_url": webhook_url,
+        },
+    )
 
 
 @login_required
@@ -375,18 +980,67 @@ def freeze_handoff(request: HttpRequest, shift_id: int) -> HttpResponse:
 @login_required
 @require_POST
 @_guard_domain_errors
+@rate_limit("ai_summary", limit=30, window=3600, by="user")
+def handoff_summary(request: HttpRequest, shift_id: int) -> HttpResponse:
+    """Generate (or regenerate) the AI briefing for a frozen handoff packet."""
+    from .ai import AISummaryError
+    from .services import generate_handoff_summary
+
+    shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
+    _remember_location(request, shift)
+    require_tier(request.user, shift.location, CapabilityTier.MANAGER)
+    packet = getattr(shift, "handoff_packet", None)
+    if packet is None:
+        messages.error(request, "Freeze the packet before generating a summary.")
+    else:
+        try:
+            generate_handoff_summary(packet, actor=request.user, force=True)
+        except AISummaryError:
+            # A provider outage must not 500 the page; the packet is unchanged.
+            logger.exception("AI summary generation failed for packet %s", packet.pk)
+            messages.error(request, "The summary service is unavailable right now. Try again later.")
+        else:
+            messages.success(request, "Summary generated.")
+    return redirect("handoff_preview", shift_id=shift.pk)
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
 def send_handoff(request: HttpRequest, shift_id: int) -> HttpResponse:
+    from .enums import DispatchChannel, IntegrationStatus
+    from .models import IntegrationConnection
+
     shift = get_object_or_404(Shift.objects.select_related("location"), pk=shift_id)
     _remember_location(request, shift)
     require_tier(request.user, shift.location, CapabilityTier.MANAGER)
     packet = getattr(shift, "handoff_packet", None)
     if packet is None:
         raise DomainError("Freeze the handoff packet before sending it.")
-    recipient = (request.POST.get("recipient") or "").strip()
-    if not recipient:
-        raise DomainError("A recipient is required.")
-    queue_handoff_dispatch(packet=packet, recipient=recipient, channel="email", actor=request.user)
-    messages.success(request, f"Handoff queued for {recipient}.")
+    channel = (request.POST.get("channel") or DispatchChannel.EMAIL).strip()
+    if channel == DispatchChannel.WEBHOOK:
+        # Never trust POST recipient for webhooks — managers could exfiltrate
+        # the handoff snapshot to an attacker-controlled URL.
+        integration = IntegrationConnection.objects.filter(
+            location=shift.location,
+            provider="webhook",
+            status=IntegrationStatus.CONFIGURED,
+        ).first()
+        recipient = ((integration.config or {}).get("url") or "").strip() if integration else ""
+        if not recipient:
+            raise DomainError("Configure a webhook integration URL before sending.")
+        queue_handoff_dispatch(
+            packet=packet, recipient=recipient, channel=DispatchChannel.WEBHOOK, actor=request.user
+        )
+        messages.success(request, "Handoff webhook queued.")
+    else:
+        recipient = (request.POST.get("recipient") or "").strip()
+        if not recipient:
+            raise DomainError("A recipient is required.")
+        queue_handoff_dispatch(
+            packet=packet, recipient=recipient, channel=DispatchChannel.EMAIL, actor=request.user
+        )
+        messages.success(request, f"Handoff queued for {recipient}.")
     return redirect("handoff_preview", shift_id=shift.pk)
 
 
@@ -394,7 +1048,8 @@ def send_handoff(request: HttpRequest, shift_id: int) -> HttpResponse:
 @require_POST
 @_guard_domain_errors
 def read_notifications(request: HttpRequest, location_id: int) -> HttpResponse:
-    location = get_object_or_404(accessible_locations(request.user), pk=location_id)
+    location = get_object_or_404(entitled_locations(request.user), pk=location_id)
+    require_member(request.user, location)
     mark_notifications_read(request.user, location=location)
     return redirect("shift_dashboard_location", location_id=location.pk)
 
@@ -467,9 +1122,9 @@ def corrective_action_verify(request: HttpRequest, capa_id: int) -> HttpResponse
 @_guard_domain_errors
 def governance(request: HttpRequest) -> HttpResponse:
     """Template rollout governance: library versions the viewer can publish, and
-    recent rollouts. Org-level, so it spans the viewer's accessible orgs."""
+    recent rollouts. Org-level, so it spans the viewer's entitled orgs."""
     org_ids = list(
-        accessible_locations(request.user).values_list("organization_id", flat=True).distinct()
+        entitled_locations(request.user).values_list("organization_id", flat=True).distinct()
     )
     versions = (
         LibraryTemplateVersion.objects.filter(library__organization_id__in=org_ids)
@@ -493,7 +1148,7 @@ def governance(request: HttpRequest) -> HttpResponse:
 @require_POST
 @_guard_domain_errors
 def rollout_launch(request: HttpRequest) -> HttpResponse:
-    org_ids = accessible_locations(request.user).values_list("organization_id", flat=True)
+    org_ids = entitled_locations(request.user).values_list("organization_id", flat=True)
     version = get_object_or_404(
         LibraryTemplateVersion.objects.filter(library__organization_id__in=org_ids),
         pk=request.POST.get("source_version"),
@@ -514,7 +1169,7 @@ def rollout_launch(request: HttpRequest) -> HttpResponse:
 @login_required
 @_guard_domain_errors
 def rollout_detail(request: HttpRequest, rollout_id: int) -> HttpResponse:
-    org_ids = accessible_locations(request.user).values_list("organization_id", flat=True)
+    org_ids = entitled_locations(request.user).values_list("organization_id", flat=True)
     rollout = get_object_or_404(
         TemplateRollout.objects.filter(organization_id__in=org_ids)
         .select_related("source_version", "region", "initiated_by")
@@ -522,6 +1177,301 @@ def rollout_detail(request: HttpRequest, rollout_id: int) -> HttpResponse:
         pk=rollout_id,
     )
     return render(request, "shifts/rollout_detail.html", {"rollout": rollout})
+
+
+@login_required
+@_guard_domain_errors
+def certifications(request: HttpRequest, location_id: int) -> HttpResponse:
+    """Manager view of a location's team certifications, gaps, and a record form."""
+    from django.contrib.auth import get_user_model
+
+    from .models import Certification, CertificationType
+    from .selectors import certification_gaps
+
+    location = get_object_or_404(accessible_locations(request.user), pk=location_id)
+    require_tier(request.user, location, CapabilityTier.MANAGER)
+    org = location.organization
+    members = (
+        get_user_model()
+        .objects.filter(memberships__location=location, memberships__is_active=True)
+        .distinct()
+        .order_by("username")
+    )
+    context = {
+        "location": location,
+        "cert_types": CertificationType.objects.filter(organization=org, is_active=True),
+        "members": members,
+        "certs": (
+            Certification.objects.filter(organization=org, user__in=members)
+            .select_related("user", "certification_type")
+            .order_by("-issued_at")[:100]
+        ),
+        "gaps": certification_gaps(location),
+    }
+    return render(request, "shifts/certifications.html", context)
+
+
+@login_required
+def notification_settings(request: HttpRequest) -> HttpResponse:
+    """Per-user delivery preferences: digest, email, SMS, and push."""
+    from .services import notification_preference_for
+
+    preference = notification_preference_for(request.user)
+    if request.method == "POST":
+        form = NotificationPreferenceForm(request.POST, instance=preference)
+        if form.is_valid():
+            form.save()
+            return redirect("notification_settings")
+    else:
+        form = NotificationPreferenceForm(instance=preference)
+    return render(
+        request,
+        "shifts/settings_notifications.html",
+        {
+            "form": form,
+            "vapid_public_key": getattr(settings, "WEB_PUSH_VAPID_PUBLIC_KEY", ""),
+        },
+    )
+
+
+@login_required
+@_guard_domain_errors
+def integrations(request: HttpRequest, location_id=None) -> HttpResponse:
+    """Connect labor schedulers (7shifts / HotSchedules / Sling / When I Work)."""
+    from .labor import PROVIDER_LABELS
+    from .models import IntegrationConnection
+    from .services import sync_labor_roster, upsert_integration
+
+    location = _active_location(request.user, location_id)
+    if location is None:
+        return render(request, "shifts/no_access.html")
+    require_tier(request.user, location, CapabilityTier.MANAGER)
+    form = LaborIntegrationForm(request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        provider = form.cleaned_data["provider"]
+        config_key = {
+            "seven_shifts": "company_id",
+            "hotschedules": "store_id",
+            "sling": "organization_id",
+            "wheniwork": "location_id",
+        }.get(provider, "external_id")
+        config = {}
+        if form.cleaned_data.get("company_id"):
+            config[config_key] = form.cleaned_data["company_id"].strip()
+        upsert_integration(
+            location=location,
+            actor=request.user,
+            provider=provider,
+            config=config,
+            secrets={"api_key": form.cleaned_data["api_key"]},
+        )
+        try:
+            result = sync_labor_roster(
+                location=location, actor=request.user, provider=provider
+            )
+            messages.success(
+                request,
+                f"Connected {PROVIDER_LABELS.get(provider, provider)} "
+                f"({result['count']} on-duty slots).",
+            )
+        except DomainError as exc:
+            messages.warning(request, f"Saved credentials; sync failed: {exc}")
+        return redirect("integrations_location", location_id=location.id)
+    connections = list(
+        IntegrationConnection.objects.filter(location=location).order_by("provider")
+    )
+    for conn in connections:
+        conn.label = PROVIDER_LABELS.get(conn.provider, conn.provider)
+    return render(
+        request,
+        "shifts/integrations.html",
+        {
+            "location": location,
+            "form": form,
+            "connections": connections,
+        },
+    )
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def integrations_sync(request: HttpRequest, location_id: int, provider: str) -> HttpResponse:
+    from .services import sync_labor_roster
+
+    location = get_object_or_404(accessible_locations(request.user), pk=location_id)
+    require_tier(request.user, location, CapabilityTier.MANAGER)
+    result = sync_labor_roster(location=location, actor=request.user, provider=provider)
+    messages.success(request, f"Synced {result['count']} roster slots from {provider}.")
+    return redirect("integrations_location", location_id=location.id)
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def integrations_disconnect(
+    request: HttpRequest, location_id: int, connection_id: int
+) -> HttpResponse:
+    from .models import IntegrationConnection
+
+    location = get_object_or_404(accessible_locations(request.user), pk=location_id)
+    require_tier(request.user, location, CapabilityTier.MANAGER)
+    conn = get_object_or_404(IntegrationConnection, pk=connection_id, location=location)
+    provider = conn.provider
+    conn.delete()
+    messages.success(request, f"Disconnected {provider}.")
+    return redirect("integrations_location", location_id=location.id)
+
+
+@login_required
+@_guard_domain_errors
+def region_rollup(request: HttpRequest) -> HttpResponse:
+    """Multi-location compliance rollup for area managers / owners."""
+    locations = list(entitled_locations(request.user).order_by("name")[:50])
+    if not locations:
+        return render(request, "shifts/no_access.html")
+    cards = rollup(locations, window=Window.trailing(days=DEFAULT_WINDOW_DAYS))
+    return render(
+        request,
+        "shifts/region_rollup.html",
+        {"cards": cards, "window_days": DEFAULT_WINDOW_DAYS, "locations": locations},
+    )
+
+
+@login_required
+@_guard_domain_errors
+def team(request: HttpRequest, location_id=None) -> HttpResponse:
+    """Team roster + pending invitations for managers. Send new invites here."""
+    from .models import Invitation, Membership
+
+    location = _active_location(request.user, location_id)
+    if location is None:
+        return render(request, "shifts/no_access.html")
+    require_tier(request.user, location, CapabilityTier.MANAGER)
+    members = (
+        Membership.objects.filter(location=location, is_active=True)
+        .select_related("user")
+        .order_by("-capability_tier", "user__username")
+    )
+    invitations = Invitation.objects.filter(
+        location=location, accepted_at__isnull=True, revoked_at__isnull=True
+    ).order_by("-created_at")
+    return render(
+        request,
+        "shifts/team.html",
+        {
+            "location": location,
+            "members": members,
+            "invitations": [inv for inv in invitations if not inv.is_expired()],
+            "form": InviteForm(),
+        },
+    )
+
+
+@login_required
+@require_POST
+@rate_limit("team_invite", limit=30, window=3600, by="user")
+@_guard_domain_errors
+def team_invite(request: HttpRequest, location_id: int) -> HttpResponse:
+    from .services import invite_teammate
+
+    location = get_object_or_404(Location, pk=location_id)
+    form = InviteForm(request.POST)
+    if form.is_valid():
+        invite_teammate(
+            location=location,
+            email=form.cleaned_data["email"],
+            tier=form.cleaned_data["capability_tier"],
+            actor=request.user,
+        )
+        messages.success(request, f"Invitation sent to {form.cleaned_data['email']}.")
+    else:
+        messages.error(request, "Enter a valid email and role.")
+    return redirect("team_location", location_id=location.id)
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def team_offboard(request: HttpRequest, membership_id: int) -> HttpResponse:
+    from .models import Membership
+    from .services import offboard_member
+
+    membership = get_object_or_404(
+        Membership.objects.select_related("location", "user"), pk=membership_id
+    )
+    _remember_location(request, membership)
+    require_tier(request.user, membership.location, CapabilityTier.MANAGER)
+    offboard_member(membership, actor=request.user)
+    messages.success(request, f"Offboarded {membership.user.get_username()}.")
+    return redirect("team_location", location_id=membership.location_id)
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def invite_revoke(request: HttpRequest, invite_id: int) -> HttpResponse:
+    from .models import Invitation
+    from .services import revoke_invitation
+
+    invitation = get_object_or_404(Invitation, pk=invite_id)
+    location_id = invitation.location_id
+    revoke_invitation(invitation, actor=request.user)
+    messages.info(request, "Invitation revoked.")
+    return redirect("team_location", location_id=location_id)
+
+
+@login_required
+@_guard_domain_errors
+def setup(request: HttpRequest, location_id=None) -> HttpResponse:
+    """Guided-setup checklist for a new restaurant."""
+    from .services import setup_progress
+
+    location = _active_location(request.user, location_id)
+    if location is None:
+        return render(request, "shifts/no_access.html")
+    require_member(request.user, location)
+    return render(
+        request,
+        "shifts/setup.html",
+        {"location": location, "progress": setup_progress(location)},
+    )
+
+
+@login_required
+@require_POST
+@_guard_domain_errors
+def certification_record(request: HttpRequest, location_id: int) -> HttpResponse:
+    from django.contrib.auth import get_user_model
+    from django.utils.dateparse import parse_date
+
+    from .models import CertificationType
+    from .services import record_certification
+
+    location = get_object_or_404(accessible_locations(request.user), pk=location_id)
+    request.shift_os_location_id = location.pk
+    org = location.organization
+    cert_type = get_object_or_404(
+        CertificationType.objects.filter(organization=org), pk=request.POST.get("certification_type")
+    )
+    holder = get_object_or_404(
+        get_user_model().objects.filter(
+            memberships__location__organization=org, memberships__is_active=True
+        ).distinct(),
+        pk=request.POST.get("user"),
+    )
+    issued = parse_date(request.POST.get("issued_at", "")) or timezone.localdate()
+    record_certification(
+        organization=org,
+        actor=request.user,
+        user=holder,
+        certification_type=cert_type,
+        issued_at=issued,
+        reference=request.POST.get("reference", ""),
+        file=request.FILES.get("file"),
+    )
+    messages.success(request, "Certification recorded.")
+    return redirect("certifications", location_id=location.pk)
 
 
 @login_required
@@ -553,7 +1503,7 @@ def compliance_report_pdf(request: HttpRequest, location_id: int) -> HttpRespons
 def scorecard(request: HttpRequest, location_id: int) -> HttpResponse:
     """Manager-facing compliance & operations scorecard for a location, plus a
     worst-first rollup across every location the viewer can see."""
-    location = get_object_or_404(accessible_locations(request.user), pk=location_id)
+    location = get_object_or_404(entitled_locations(request.user), pk=location_id)
     require_tier(request.user, location, CapabilityTier.MANAGER)
     try:
         days = max(1, min(int(request.GET.get("days", DEFAULT_WINDOW_DAYS)), 366))
@@ -564,7 +1514,7 @@ def scorecard(request: HttpRequest, location_id: int) -> HttpResponse:
         "location": location,
         "days": days,
         "card": location_scorecard(location, window=window),
-        "rollup": rollup(accessible_locations(request.user), window=window),
+        "rollup": rollup(entitled_locations(request.user), window=window),
     }
     return render(request, "shifts/scorecard.html", context)
 

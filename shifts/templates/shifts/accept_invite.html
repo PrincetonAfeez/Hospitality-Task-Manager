@@ -1,0 +1,43 @@
+{% extends "shifts/base.html" %}
+{% block title %}Accept invitation · Shift OS{% endblock %}
+{% block content %}
+<section class="auth">
+  {% if invalid %}
+    <div class="panel">
+      <h1>{% if need_secret %}Invitation incomplete{% else %}Invitation expired{% endif %}</h1>
+      <p class="subtle">
+        {% if need_secret %}
+          Open the full link from your invitation email (it includes a one-time code).
+        {% else %}
+          This invitation is no longer valid. Ask a manager to send a new one.
+        {% endif %}
+      </p>
+    </div>
+  {% else %}
+    <div class="panel">
+      <p class="eyebrow">{{ invitation.location.name }}</p>
+      <h1>Join the team</h1>
+      <p class="subtle">You've been invited as {{ invitation.get_capability_tier_display }}.</p>
+
+      <form method="post" action="{% url 'accept_invite' invite_prefix %}">
+        {% csrf_token %}
+        <input type="hidden" name="k" value="{{ invite_secret }}">
+        {% for error in form.non_field_errors %}<p class="warning-text">{{ error }}</p>{% endfor %}
+        {% if existing %}
+          <p>Accept to add <strong>{{ invitation.email }}</strong> to this team.</p>
+          <p class="subtle">You must be signed in as that email to accept.</p>
+        {% else %}
+          {% for field in form %}
+            <label class="field-row">
+              <span>{{ field.label }}</span>
+              {{ field }}
+              {% for error in field.errors %}<span class="warning-text">{{ error }}</span>{% endfor %}
+            </label>
+          {% endfor %}
+        {% endif %}
+        <button class="primary">Accept invitation</button>
+      </form>
+    </div>
+  {% endif %}
+</section>
+{% endblock %}

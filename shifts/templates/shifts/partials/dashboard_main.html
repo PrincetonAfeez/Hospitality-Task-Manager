@@ -4,6 +4,16 @@
   UTC, so an 11:00 PM closing task was being shown to the floor as 6:00 AM.
 {% endcomment %}
 {% timezone location.timezone %}
+{% if subscription and subscription.status == "trialing" and can_manage %}
+  <div class="trial-banner">
+    Free trial — {{ subscription.trial_days_left }} day{{ subscription.trial_days_left|pluralize }} left.
+    <a href="{% url 'billing' %}">Subscribe</a>
+  </div>
+{% elif subscription and subscription.status == "past_due" and can_manage %}
+  <div class="trial-banner warning-text">
+    Payment failed — <a href="{% url 'billing' %}">update billing</a> to avoid interruption.
+  </div>
+{% endif %}
 <div id="dashboard" class="dashboard">
   <section class="hero-band">
     <div>
@@ -52,6 +62,9 @@
       {% endif %}
       {% if can_manage %}
         <a class="button" href="{% url 'scorecard' location.id %}">Scorecard</a>
+        <a class="button" href="{% url 'certifications' location.id %}">
+          Certs{% if cert_gap_count %} <span class="badge-alert">{{ cert_gap_count }}</span>{% endif %}
+        </a>
       {% endif %}
     </div>
   </section>
@@ -62,6 +75,35 @@
     <div><strong>{{ task_counts.pending_evidence }}</strong><span>Evidence</span></div>
     <div><strong>{{ active_86|length }}</strong><span>86</span></div>
   </section>
+
+  {% if on_duty or covers %}
+  <section class="roster-strip" aria-label="Tonight's floor">
+    {% if on_duty %}
+      <div class="roster-block">
+        <h2 class="roster-heading">Who’s on</h2>
+        <ul class="roster-list">
+          {% for slot in on_duty %}
+            <li>
+              <strong>{{ slot.employee_name }}</strong>
+              {% if slot.role %}<span class="subtle">{{ slot.role }}</span>{% endif %}
+              <span class="subtle">{{ slot.starts_at|time:"g:i A" }}–{{ slot.ends_at|time:"g:i A" }}</span>
+            </li>
+          {% endfor %}
+        </ul>
+      </div>
+    {% endif %}
+    {% if covers %}
+      <div class="roster-block covers-block">
+        <h2 class="roster-heading">Covers / sales</h2>
+        <p>
+          {% if covers.covers %}<strong>{{ covers.covers }}</strong> covers{% endif %}
+          {% if covers.sales %} · <strong>${{ covers.sales|floatformat:0 }}</strong>{% endif %}
+          <span class="subtle">via {{ covers.source }}</span>
+        </p>
+      </div>
+    {% endif %}
+  </section>
+  {% endif %}
 
   <div class="work-grid">
     <section class="task-column">

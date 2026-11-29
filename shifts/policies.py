@@ -151,27 +151,75 @@ def accessible_locations(user):
     return (direct | via_region | via_org).distinct()
 
 
-def require_member(user, location: Location) -> AccessGrant:
+def require_member(user, location: Location, *, check_entitlement: bool = True) -> AccessGrant:
     """Raise NotAMember unless the user has some access to the location."""
     membership = membership_for(user, location)
     if membership is not None:
         # Still resolve the effective tier: a store manager who is also an area
         # manager acts at the higher of the two.
         tier = effective_tier(user, location) or membership.capability_tier
-        return AccessGrant(capability_tier=tier, source="location")
-    tier = effective_tier(user, location)
-    if tier is None:
-        raise NotAMember()
-    return AccessGrant(capability_tier=tier, source="region_or_org")
+        grant = AccessGrant(capability_tier=tier, source="location")
+    else:
+        tier = effective_tier(user, location)
+        if tier is None:
+            raise NotAMember()
+        grant = AccessGrant(capability_tier=tier, source="region_or_org")
+    if check_entitlement:
+        from .entitlement import require_entitlement
+
+        require_entitlement(location.organization)
+    return grant
 
 
-def require_tier(user, location: Location, minimum: int) -> AccessGrant:
-    grant = require_member(user, location)
+def require_tier(user, location: Location, minimum: int, *, check_entitlement: bool = True) -> AccessGrant:
+    grant = require_member(user, location, check_entitlement=check_entitlement)
     if grant.capability_tier < minimum:
         raise InsufficientTier(
             f"This action requires {CapabilityTier(minimum).label} or above."
         )
     return grant
+
+
+def effective_org_tier(user, organization) -> int | None:
+    """The highest tier a user holds anywhere in an organization.
+
+    For org-level actions (managing certifications, training resources) that are
+    not tied to one location. Considers org, region and any-location grants.
+    """
+    if not getattr(user, "is_authenticated", False) or not organization.is_active:
+        return None
+    tiers = []
+    org = OrganizationMembership.objects.filter(
+        user=user, organization=organization, is_active=True
+    ).aggregate(t=Max("capability_tier"))["t"]
+    if org is not None:
+        tiers.append(org)
+    region = RegionMembership.objects.filter(
+        user=user, region__organization=organization, is_active=True, region__is_active=True
+    ).aggregate(t=Max("capability_tier"))["t"]
+    if region is not None:
+        tiers.append(region)
+    direct = Membership.objects.filter(
+        user=user, location__organization=organization, is_active=True, location__is_active=True
+    ).aggregate(t=Max("capability_tier"))["t"]
+    if direct is not None:
+        tiers.append(direct)
+    return max(tiers) if tiers else None
+
+
+def require_org_tier(user, organization, minimum: int, *, check_entitlement: bool = True):
+    tier = effective_org_tier(user, organization)
+    if tier is None:
+        raise NotAMember()
+    if tier < minimum:
+        raise InsufficientTier(
+            f"This action requires {CapabilityTier(minimum).label} or above in the organization."
+        )
+    if check_entitlement:
+        from .entitlement import require_entitlement
+
+        require_entitlement(organization)
+    return tier
 
 
 def can_manage(user, location: Location) -> bool:

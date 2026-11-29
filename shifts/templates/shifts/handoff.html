@@ -22,6 +22,21 @@
   </div>
 
   {% if packet %}
+    <div class="panel">
+      <div class="section-head">
+        <h2>✨ AI briefing</h2>
+        <form method="post" action="{% url 'handoff_summary' shift.id %}">
+          {% csrf_token %}<button>{% if packet.ai_summary %}Regenerate{% else %}Generate summary{% endif %}</button>
+        </form>
+      </div>
+      {% if packet.ai_summary %}
+        <p class="ai-summary">{{ packet.ai_summary }}</p>
+        <p class="subtle">Generated {{ packet.ai_summary_generated_at }}</p>
+      {% else %}
+        <p class="subtle">Generate a plain-language handoff briefing from this packet.</p>
+      {% endif %}
+    </div>
+
     <div class="panel print-panel">
       <p class="subtle">Frozen {{ packet.frozen_at }} by {{ packet.created_by }}</p>
 
@@ -69,9 +84,19 @@
       <h2>Send</h2>
       <form method="post" action="{% url 'send_handoff' shift.id %}" class="stack">
         {% csrf_token %}
+        <input type="hidden" name="channel" value="email">
         <input class="field" type="email" name="recipient" required placeholder="Incoming manager's email">
         <button class="primary">Queue handoff email</button>
       </form>
+      {% if webhook_integration_url %}
+      <form method="post" action="{% url 'send_handoff' shift.id %}" class="stack" style="margin-top:1rem">
+        {% csrf_token %}
+        <input type="hidden" name="channel" value="webhook">
+        <input type="hidden" name="recipient" value="{{ webhook_integration_url }}">
+        <p class="subtle">Webhook: {{ webhook_integration_url }}</p>
+        <button>Queue handoff webhook</button>
+      </form>
+      {% endif %}
       <div class="compact-list">
         {% for dispatch in packet.dispatches.all %}
           <div class="compact-row">

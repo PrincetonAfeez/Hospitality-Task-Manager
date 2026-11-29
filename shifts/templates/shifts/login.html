@@ -7,6 +7,8 @@
     <h1>Shift OS</h1>
     {{ form.as_p }}
     <button class="primary wide">Sign in</button>
+    <p class="subtle"><a href="{% url 'password_reset' %}">Forgot your password?</a></p>
+    <p class="subtle">New here? <a href="{% url 'signup' %}">Start your restaurant</a>.</p>
   </form>
 </section>
 {% endblock %}

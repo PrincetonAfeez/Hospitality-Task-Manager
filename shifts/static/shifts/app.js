@@ -203,6 +203,25 @@
       navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
     }
 
+    // PWA install prompt — show a lightweight banner when the browser offers it.
+    let deferredInstall = null;
+    window.addEventListener("beforeinstallprompt", (event) => {
+      event.preventDefault();
+      deferredInstall = event;
+      const banner = document.getElementById("install-banner");
+      if (banner) banner.classList.add("is-visible");
+    });
+    document.getElementById("install-app")?.addEventListener("click", async () => {
+      if (!deferredInstall) return;
+      deferredInstall.prompt();
+      await deferredInstall.userChoice;
+      deferredInstall = null;
+      document.getElementById("install-banner")?.classList.remove("is-visible");
+    });
+    document.getElementById("install-dismiss")?.addEventListener("click", () => {
+      document.getElementById("install-banner")?.classList.remove("is-visible");
+    });
+
     // Clear every cache and queue on logout; floor tablets are shared devices.
     document.querySelector('form[action*="logout"]')?.addEventListener("submit", () => {
       navigator.serviceWorker?.controller?.postMessage("purge");

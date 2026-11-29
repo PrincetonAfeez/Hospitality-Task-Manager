@@ -39,14 +39,31 @@ def current_shift_for(location, now=None):
     materialisation horizon in the future, and only CANCELLED/HANDED_OFF were
     excluded, so a CLOSED shift stayed "current" forever. Both are scoped here:
     never ahead of today's business date, never in a terminal state.
+
+    When opening/service/closing coexist on the same business date, prefer the
+    operationally live state (OPEN > CLOSING > OPENING > SCHEDULED) rather than
+    whichever row has the latest utc_start.
     """
+    from django.db.models import Case, IntegerField, Value, When
+
+    from .enums import ShiftState
+
     now = now or timezone.now()
     today = business_date_for(now, location)
+    state_rank = Case(
+        When(state=ShiftState.OPEN, then=Value(0)),
+        When(state=ShiftState.CLOSING, then=Value(1)),
+        When(state=ShiftState.OPENING, then=Value(2)),
+        When(state=ShiftState.SCHEDULED, then=Value(3)),
+        default=Value(9),
+        output_field=IntegerField(),
+    )
     return (
         Shift.objects.filter(location=location, business_date__lte=today)
         .exclude(state__in=TERMINAL_SHIFT_STATES)
         .select_related("location", "template")
-        .order_by("-business_date", "-utc_start")
+        .annotate(_state_rank=state_rank)
+        .order_by("-business_date", "_state_rank", "-utc_start")
         .first()
     )
 
@@ -126,6 +143,7 @@ def dashboard_context(user, location, shift):
             location=location, resolved_at__isnull=True
         ).select_related("actor")[:10],
         "corrective_actions": open_corrective_actions(location)[:10],
+        "cert_gap_count": len(certification_gaps(location)) if can_manage(user, location) else 0,
     }
 
 
@@ -136,3 +154,45 @@ def open_corrective_actions(location):
         .select_related("assigned_to", "raised_by")
         .order_by("-severity", "due_at")
     )
+
+
+def certification_gaps(location):
+    """Active members of a location missing a valid required certification.
+
+    A gap is any (member, required cert type) pair with no current, unrevoked
+    certification. Resolved in three queries, not one per member.
+    """
+    from collections import defaultdict
+
+    from django.contrib.auth import get_user_model
+    from django.db.models import Q
+
+    from .models import Certification, CertificationType
+
+    required = list(
+        CertificationType.objects.filter(
+            organization=location.organization, is_required=True, is_active=True
+        )
+    )
+    if not required:
+        return []
+    members = list(
+        get_user_model()
+        .objects.filter(memberships__location=location, memberships__is_active=True)
+        .distinct()
+    )
+    today = timezone.localdate()
+    held = defaultdict(set)
+    for user_id, type_id in Certification.objects.filter(
+        user__in=members, organization=location.organization, revoked_at__isnull=True
+    ).filter(Q(expires_at__isnull=True) | Q(expires_at__gte=today)).values_list(
+        "user_id", "certification_type_id"
+    ):
+        held[user_id].add(type_id)
+
+    gaps = []
+    for member in members:
+        for cert_type in required:
+            if cert_type.id not in held[member.id]:
+                gaps.append({"user": member, "certification_type": cert_type})
+    return gaps

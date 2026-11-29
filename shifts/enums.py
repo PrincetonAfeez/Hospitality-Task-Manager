@@ -188,6 +188,7 @@ class NotificationVerb(models.TextChoices):
     TASK_SKIPPED = "task_skipped", "Task skipped"
     HANDOFF_READY = "handoff_ready", "Handoff ready"
     ESCALATED = "escalated", "Escalated"
+    CERT_EXPIRING = "cert_expiring", "Certification expiring"
 
 
 class AuditVerb(models.TextChoices):
@@ -231,6 +232,26 @@ class AuditVerb(models.TextChoices):
     TEMPLATE_IMPORTED = "template.imported", "Library template imported"
     ROLLOUT_STARTED = "rollout.started", "Template rollout started"
     ROLLOUT_FINISHED = "rollout.finished", "Template rollout finished"
+    RESOURCE_ADDED = "resource.added", "Training resource added"
+    CERT_RECORDED = "cert.recorded", "Certification recorded"
+    CERT_REVOKED = "cert.revoked", "Certification revoked"
+    CERT_EXPIRY_WARNED = "cert.expiry_warned", "Certification expiry warned"
+    SIGNUP_COMPLETED = "signup.completed", "Self-serve signup completed"
+    AI_SUMMARY_GENERATED = "ai.summary_generated", "AI shift summary generated"
+    INVITE_SENT = "invite.sent", "Team invitation sent"
+    INVITE_ACCEPTED = "invite.accepted", "Team invitation accepted"
+    INVITE_REVOKED = "invite.revoked", "Team invitation revoked"
+    MEMBER_OFFBOARDED = "member.offboarded", "Team member offboarded"
+    SUBSCRIPTION_STARTED = "subscription.started", "Subscription trial started"
+    SUBSCRIPTION_ACTIVATED = "subscription.activated", "Subscription activated"
+    SUBSCRIPTION_PAST_DUE = "subscription.past_due", "Subscription past due"
+    SUBSCRIPTION_CANCELED = "subscription.canceled", "Subscription canceled"
+    PLAN_CHANGED = "subscription.plan_changed", "Subscription plan changed"
+    PAYMENT_METHOD_ATTACHED = "billing.payment_method_attached", "Payment method attached"
+    INVOICE_ISSUED = "billing.invoice_issued", "Invoice issued"
+    PAYMENT_SUCCEEDED = "billing.payment_succeeded", "Payment succeeded"
+    PAYMENT_FAILED = "billing.payment_failed", "Payment failed"
+    DUNNING_NOTICE = "billing.dunning_notice", "Dunning notice sent"
     INTEGRATION_CONFIGURED = "integration.configured", "Integration configured"
     RETENTION_APPLIED = "retention.applied", "Retention policy applied"
     SUPPORT_ACTION = "support.action", "Support action taken"
@@ -272,6 +293,34 @@ class RunState(models.TextChoices):
 class RolloutScope(models.TextChoices):
     ORGANIZATION = "organization", "Whole organization"
     REGION = "region", "Region"
+
+
+class TrainingResourceKind(models.TextChoices):
+    DOCUMENT = "document", "Document"
+    VIDEO = "video", "Video"
+    LINK = "link", "Link"
+    TEXT = "text", "Written SOP"
+
+
+class CertificationState(models.TextChoices):
+    VALID = "valid", "Valid"
+    EXPIRING = "expiring", "Expiring soon"
+    EXPIRED = "expired", "Expired"
+    REVOKED = "revoked", "Revoked"
+
+
+class SubscriptionStatus(models.TextChoices):
+    TRIALING = "trialing", "Trialing"
+    ACTIVE = "active", "Active"
+    PAST_DUE = "past_due", "Past due"
+    CANCELED = "canceled", "Canceled"
+
+
+class InvoiceStatus(models.TextChoices):
+    OPEN = "open", "Open"
+    PAID = "paid", "Paid"
+    FAILED = "failed", "Failed"
+    VOID = "void", "Void"
 
 
 class RolloutState(models.TextChoices):
@@ -372,6 +421,7 @@ class ApiScope(models.TextChoices):
     READ_LOG = "log:read", "Read manager log"
     WRITE_LOG = "log:write", "Write manager log"
     READ_EXPORTS = "exports:read", "Read exports"
+    WRITE_EXPORTS = "exports:write", "Request exports"
     READ_LOCATIONS = "locations:read", "Read locations"
     READ_NOTIFICATIONS = "notifications:read", "Read notifications"
     WRITE_NOTIFICATIONS = "notifications:write", "Clear notifications"
@@ -380,3 +430,9 @@ class ApiScope(models.TextChoices):
     READ_ANALYTICS = "analytics:read", "Read analytics & scorecards"
     READ_ROLLOUTS = "rollouts:read", "Read template rollouts"
     WRITE_ROLLOUTS = "rollouts:write", "Launch template rollouts"
+    READ_CERTIFICATIONS = "certifications:read", "Read certifications"
+    WRITE_CERTIFICATIONS = "certifications:write", "Manage certifications"
+    READ_LABOR = "labor:read", "Read labor / who's-on roster"
+    WRITE_LABOR = "labor:write", "Sync labor integrations"
+    READ_INTEGRATIONS = "integrations:read", "Read integrations"
+    WRITE_INTEGRATIONS = "integrations:write", "Manage integrations"

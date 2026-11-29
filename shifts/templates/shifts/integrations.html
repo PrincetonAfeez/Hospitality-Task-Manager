@@ -1,0 +1,57 @@
+{% extends "shifts/base.html" %}
+{% block title %}Integrations · Shift OS{% endblock %}
+{% block content %}
+<section class="settings">
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">{{ location.name }}</p>
+      <h1>Integrations</h1>
+      <p class="subtle">Connect the labor scheduler you already use. Shift OS pulls a read-only who’s-on roster — it does not replace scheduling.</p>
+    </div>
+  </div>
+
+  <section class="panel">
+    <h2>Connect a labor provider</h2>
+    <form method="post" action="{% url 'integrations_location' location.id %}" class="stack">
+      {% csrf_token %}
+      {% for field in form %}
+        <label class="field-label">
+          {{ field.label }}
+          {{ field }}
+          {% if field.errors %}<span class="warning-text">{{ field.errors|join:" " }}</span>{% endif %}
+          {% if field.help_text %}<span class="subtle">{{ field.help_text }}</span>{% endif %}
+        </label>
+      {% endfor %}
+      <button class="primary">Save &amp; sync</button>
+    </form>
+  </section>
+
+  <section class="panel">
+    <h2>Connected</h2>
+    {% if connections %}
+      <div class="compact-list">
+        {% for conn in connections %}
+          <div class="compact-row">
+            <span>
+              <strong>{{ conn.label }}</strong>
+              · {{ conn.get_status_display }}
+              {% if conn.last_synced_at %}<span class="subtle">synced {{ conn.last_synced_at|timesince }} ago</span>{% endif %}
+              {% if conn.last_error %}<span class="warning-text">{{ conn.last_error|truncatechars:80 }}</span>{% endif %}
+            </span>
+            <span>
+              <form method="post" action="{% url 'integrations_sync' location.id conn.provider %}" class="inline-form">
+                {% csrf_token %}<button type="submit">Sync</button>
+              </form>
+              <form method="post" action="{% url 'integrations_disconnect' location.id conn.id %}" class="inline-form">
+                {% csrf_token %}<button type="submit">Disconnect</button>
+              </form>
+            </span>
+          </div>
+        {% endfor %}
+      </div>
+    {% else %}
+      <p class="subtle">No integrations yet. Connect 7shifts, HotSchedules, Sling, or When I Work above.</p>
+    {% endif %}
+  </section>
+</section>
+{% endblock %}

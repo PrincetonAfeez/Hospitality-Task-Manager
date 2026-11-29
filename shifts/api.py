@@ -7,7 +7,14 @@ from django.core.exceptions import PermissionDenied, ValidationError as DjangoVa
 from django.http import FileResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from django.utils.dateparse import parse_datetime
+from django.utils.dateparse import parse_date, parse_datetime
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    extend_schema,
+    extend_schema_field,
+    extend_schema_view,
+)
 from rest_framework import mixins, serializers, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound
@@ -28,9 +35,12 @@ from .enums import (
 )
 from .models import (
     ApiToken,
+    Certification,
+    CertificationType,
     CorrectiveAction,
     DomainError,
     ExportRun,
+    IntegrationConnection,
     LibraryTemplateVersion,
     Location,
     ManagerLogEntry,
@@ -42,7 +52,15 @@ from .models import (
     TemplateRolloutTarget,
 )
 from .analytics import DEFAULT_WINDOW_DAYS, Window, location_scorecard, rollup
-from .policies import InsufficientTier, NotAMember, accessible_locations, require_member, require_tier
+from .entitlement import SubscriptionBlocked, entitled_locations
+from .policies import (
+    InsufficientTier,
+    NotAMember,
+    can_manage,
+    require_member,
+    require_tier,
+    station_ids_for,
+)
 from .selectors import current_shift_for, dashboard_context, visible_tasks_for
 from .services import (
     assign_corrective_action,
@@ -51,12 +69,15 @@ from .services import (
     create_log_entry,
     mark_notifications_read,
     raise_corrective_action,
+    record_certification,
+    register_push_subscription,
     reopen_task,
     replay_offline_mutation,
     request_export,
     request_template_rollout,
     resolve_corrective_action,
     resolve_log_entry,
+    revoke_certification,
     skip_task,
     start_corrective_action,
     start_task,
@@ -73,7 +94,16 @@ def shift_os_exception_handler(exc, context):
     which also meant a non-member could distinguish "exists" from "doesn't" by
     the error alone.
     """
-    if isinstance(exc, NotAMember):
+    from rest_framework.exceptions import APIException
+
+    if isinstance(exc, SubscriptionBlocked):
+        class PaymentRequired(APIException):
+            status_code = 402
+            default_detail = "Subscription inactive."
+            default_code = "subscription_inactive"
+
+        exc = PaymentRequired(str(exc) or "Subscription inactive.")
+    elif isinstance(exc, NotAMember):
         exc = NotFound()
     elif isinstance(exc, (InsufficientTier, PermissionDenied)):
         exc = DRFPermissionDenied(str(exc) or None)
@@ -82,6 +112,55 @@ def shift_os_exception_handler(exc, context):
     elif isinstance(exc, DjangoValidationError):
         exc = DRFValidationError({"detail": list(exc.messages)})
     return exception_handler(exc, context)
+
+
+def scoped_locations(request, *, for_write: bool = False):
+    """Locations visible to this request: ∩ ApiToken location binding.
+
+    Reads use entitled locations (blocked orgs hidden → 404 on list/retrieve).
+    Writes use all accessible locations so ``require_member`` / entitlement can
+    return a real HTTP 402 instead of a misleading 404.
+    """
+    if for_write:
+        from .policies import accessible_locations
+
+        qs = accessible_locations(request.user).select_related("organization")
+    else:
+        qs = entitled_locations(request.user)
+    token = getattr(request, "auth", None)
+    if isinstance(token, ApiToken):
+        qs = qs.filter(pk=token.location_id)
+    return qs
+
+
+def _api_token(request) -> ApiToken | None:
+    token = getattr(request, "auth", None)
+    return token if isinstance(token, ApiToken) else None
+
+
+def _station_visible_tasks(user, locations):
+    """Apply the same station scoping as ``visible_tasks_for`` across locations."""
+    from django.db.models import Q
+
+    locations = list(locations)
+    if not locations:
+        return TaskInstance.objects.none()
+    managed_ids = [loc.id for loc in locations if can_manage(user, loc)]
+    q = Q(location_id__in=managed_ids) if managed_ids else Q(pk__in=[])
+    for loc in locations:
+        if loc.id in managed_ids:
+            continue
+        station_ids = station_ids_for(user, loc)
+        if not station_ids:
+            q |= Q(location=loc, stations__isnull=True)
+        else:
+            q |= Q(location=loc) & (Q(stations__isnull=True) | Q(stations__id__in=station_ids))
+    return (
+        TaskInstance.objects.filter(q)
+        .select_related("shift", "location")
+        .prefetch_related("stations")
+        .distinct()
+    )
 
 
 class HasScope(IsAuthenticated):
@@ -180,6 +259,13 @@ class ReasonSerializer(serializers.Serializer):
     reason = serializers.CharField(min_length=3, max_length=240, trim_whitespace=True)
 
 
+class PushSubscribeSerializer(serializers.Serializer):
+    endpoint = serializers.URLField(max_length=500)
+    p256dh = serializers.CharField(max_length=200)
+    auth = serializers.CharField(max_length=100)
+    user_agent = serializers.CharField(required=False, allow_blank=True, max_length=240)
+
+
 # --- ViewSets ---------------------------------------------------------------
 
 
@@ -190,7 +276,7 @@ class LocationViewSet(viewsets.ReadOnlyModelViewSet):
     required_scope_map = {"read": ApiScope.READ_LOCATIONS}
 
     def get_queryset(self):
-        return accessible_locations(self.request.user).order_by("-created_at")
+        return scoped_locations(self.request).order_by("-created_at")
 
     @action(detail=True, methods=["get"])
     def dashboard(self, request, pk=None):
@@ -214,24 +300,24 @@ class TaskViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = TaskSerializer
     permission_classes = [HasScope]
     required_scope_map = {"read": ApiScope.READ_TASKS, "write": ApiScope.WRITE_TASKS}
+    _write_actions = frozenset({"start", "complete", "verify", "skip", "reopen"})
 
     def get_queryset(self):
-        qs = (
-            TaskInstance.objects.filter(location__in=accessible_locations(self.request.user))
-            .select_related("shift", "location")
-            .prefetch_related("stations")
-        )
+        for_write = getattr(self, "action", None) in self._write_actions
+        locations = scoped_locations(self.request, for_write=for_write)
         shift_id = self.request.query_params.get("shift")
         if shift_id:
             # Scoped lookup: Shift.objects.get() here raised DoesNotExist (500)
             # for any id outside the caller's tenant.
             shift = get_object_or_404(
-                Shift.objects.filter(location__in=accessible_locations(self.request.user)),
+                Shift.objects.filter(location__in=locations),
                 pk=shift_id,
             )
             require_member(self.request.user, shift.location)
             return visible_tasks_for(self.request.user, shift)
-        return qs
+        # Without ?shift=, still honour station scoping — listing every task at
+        # the location previously leaked other stations' work to floor staff.
+        return _station_visible_tasks(self.request.user, locations)
 
     @action(detail=True, methods=["post"])
     def start(self, request, pk=None):
@@ -290,8 +376,11 @@ class ManagerLogViewSet(
     required_scope_map = {"read": ApiScope.READ_LOG, "write": ApiScope.WRITE_LOG}
 
     def get_queryset(self):
+        for_write = getattr(self, "action", None) in {"create", "resolve"}
         return (
-            ManagerLogEntry.objects.filter(location__in=accessible_locations(self.request.user))
+            ManagerLogEntry.objects.filter(
+                location__in=scoped_locations(self.request, for_write=for_write)
+            )
             .select_related("author", "location")
             .order_by("-created_at")
         )
@@ -300,6 +389,9 @@ class ManagerLogViewSet(
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         shift = serializer.validated_data["shift"]
+        # Shift PK alone is not enough: a location-bound token must not write
+        # into another location the owner can also reach via session membership.
+        get_object_or_404(scoped_locations(request, for_write=True), pk=shift.location_id)
         require_member(request.user, shift.location)
         entry = create_log_entry(
             shift=shift,
@@ -333,13 +425,39 @@ class NotificationViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
     }
 
     def get_queryset(self):
-        return Notification.objects.filter(recipient=self.request.user).order_by("-created_at")
+        qs = Notification.objects.filter(recipient=self.request.user)
+        token = _api_token(self.request)
+        if token is not None:
+            qs = qs.filter(location_id=token.location_id)
+        return qs.order_by("-created_at")
 
     @action(detail=False, methods=["post"])
     def read(self, request):
         ids = request.data.get("ids")
-        count = mark_notifications_read(request.user, ids=ids)
+        token = _api_token(request)
+        location = token.location if token is not None else None
+        count = mark_notifications_read(request.user, ids=ids, location=location)
         return Response({"marked_read": count})
+
+    @extend_schema(
+        request=None,
+        responses={201: OpenApiTypes.OBJECT},
+        operation_id="notifications_push_subscribe",
+    )
+    @action(detail=False, methods=["post"], url_path="push-subscribe")
+    def push_subscribe(self, request):
+        """Register a browser Web Push subscription for the authenticated user."""
+        payload = PushSubscribeSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        sub = register_push_subscription(
+            user=request.user,
+            endpoint=payload.validated_data["endpoint"],
+            p256dh=payload.validated_data["p256dh"],
+            auth=payload.validated_data["auth"],
+            user_agent=payload.validated_data.get("user_agent")
+            or request.META.get("HTTP_USER_AGENT", ""),
+        )
+        return Response({"id": sub.id, "endpoint": sub.endpoint}, status=status.HTTP_201_CREATED)
 
 
 class ExportRunSerializer(serializers.ModelSerializer):
@@ -369,18 +487,18 @@ class ExportViewSet(
 
     serializer_class = ExportRunSerializer
     permission_classes = [HasScope]
-    required_scope_map = {"read": ApiScope.READ_EXPORTS, "write": ApiScope.READ_EXPORTS}
+    required_scope_map = {"read": ApiScope.READ_EXPORTS, "write": ApiScope.WRITE_EXPORTS}
 
     def get_queryset(self):
         return (
-            ExportRun.objects.filter(location__in=accessible_locations(self.request.user))
+            ExportRun.objects.filter(location__in=scoped_locations(self.request))
             .select_related("location")
             .order_by("-created_at")
         )
 
     def create(self, request, *args, **kwargs):
         location = get_object_or_404(
-            accessible_locations(request.user), pk=request.data.get("location")
+            scoped_locations(request, for_write=True), pk=request.data.get("location")
         )
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -429,9 +547,10 @@ class CorrectiveActionSerializer(serializers.ModelSerializer):
             "is_overdue", "created_at",
         ]
         read_only_fields = [
-            "id", "source", "source_type", "source_id", "state", "raised_by",
-            "root_cause", "resolution_notes", "resolved_by", "resolved_at",
-            "verified_by", "verified_at", "is_overdue", "created_at",
+            "id", "location", "shift", "source", "source_type", "source_id", "state",
+            "assigned_to", "raised_by", "root_cause", "resolution_notes",
+            "resolved_by", "resolved_at", "verified_by", "verified_at",
+            "is_overdue", "created_at",
         ]
 
 
@@ -459,9 +578,14 @@ class CorrectiveActionViewSet(
         "write": ApiScope.WRITE_CORRECTIVE_ACTIONS,
     }
 
+    _write_actions = frozenset(
+        {"create", "assign", "start", "resolve", "verify", "cancel"}
+    )
+
     def get_queryset(self):
+        for_write = getattr(self, "action", None) in self._write_actions
         qs = CorrectiveAction.objects.filter(
-            location__in=accessible_locations(self.request.user)
+            location__in=scoped_locations(self.request, for_write=for_write)
         ).select_related("location", "assigned_to", "raised_by", "resolved_by", "verified_by")
         if self.request.query_params.get("open") == "true":
             qs = qs.filter(state__in=OPEN_CAPA_STATES)
@@ -469,12 +593,29 @@ class CorrectiveActionViewSet(
 
     def create(self, request, *args, **kwargs):
         location = get_object_or_404(
-            accessible_locations(request.user), pk=request.data.get("location")
+            scoped_locations(request, for_write=True), pk=request.data.get("location")
         )
         require_tier(request.user, location, CapabilityTier.MANAGER)
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        assignee = None
+        assignee_id = request.data.get("assigned_to")
+        if assignee_id not in (None, ""):
+            # Only a member of this location may be named — never a raw global user PK.
+            assignee = get_object_or_404(
+                get_user_model().objects.filter(
+                    memberships__location=location, memberships__is_active=True
+                ).distinct(),
+                pk=assignee_id,
+            )
+        shift = None
+        shift_id = request.data.get("shift")
+        if shift_id not in (None, ""):
+            shift = get_object_or_404(
+                Shift.objects.filter(location=location),
+                pk=shift_id,
+            )
         capa = raise_corrective_action(
             location=location,
             actor=request.user,
@@ -482,7 +623,8 @@ class CorrectiveActionViewSet(
             kind=data.get("kind", CorrectiveActionKind.GENERAL),
             severity=data.get("severity", Priority.MEDIUM),
             description=data.get("description", ""),
-            assigned_to=data.get("assigned_to"),
+            assigned_to=assignee,
+            shift=shift,
             due_at=data.get("due_at"),
         )
         return Response(self.get_serializer(capa).data, status=status.HTTP_201_CREATED)
@@ -541,7 +683,7 @@ class RolloutTargetSerializer(serializers.ModelSerializer):
 
 
 class TemplateRolloutSerializer(serializers.ModelSerializer):
-    targets = RolloutTargetSerializer(many=True, read_only=True)
+    targets = serializers.SerializerMethodField()
 
     class Meta:
         model = TemplateRollout
@@ -550,6 +692,15 @@ class TemplateRolloutSerializer(serializers.ModelSerializer):
             "total", "applied", "diverged", "failed", "started_at", "finished_at",
             "created_at", "targets",
         ]
+
+    @extend_schema_field(RolloutTargetSerializer(many=True))
+    def get_targets(self, obj):
+        qs = obj.targets.all()
+        request = self.context.get("request")
+        token = _api_token(request) if request is not None else None
+        if token is not None:
+            qs = qs.filter(location_id=token.location_id)
+        return RolloutTargetSerializer(qs, many=True).data
 
 
 class TemplateRolloutCreateSerializer(serializers.Serializer):
@@ -575,31 +726,60 @@ class TemplateRolloutViewSet(
     permission_classes = [HasScope]
     required_scope_map = {"read": ApiScope.READ_ROLLOUTS, "write": ApiScope.WRITE_ROLLOUTS}
 
-    def _accessible_org_ids(self):
-        return accessible_locations(self.request.user).values_list("organization_id", flat=True)
+    def _accessible_org_ids(self, *, for_write: bool = False):
+        return scoped_locations(self.request, for_write=for_write).values_list(
+            "organization_id", flat=True
+        )
 
     def get_queryset(self):
-        return (
-            TemplateRollout.objects.filter(organization_id__in=self._accessible_org_ids())
+        for_write = getattr(self, "action", None) == "create"
+        qs = (
+            TemplateRollout.objects.filter(
+                organization_id__in=self._accessible_org_ids(for_write=for_write)
+            )
             .select_related("source_version", "region", "initiated_by")
             .prefetch_related("targets__location")
             .order_by("-created_at")
         )
+        token = _api_token(self.request)
+        if token is not None:
+            # Location-bound tokens only see rollouts that touch their location.
+            qs = qs.filter(targets__location_id=token.location_id).distinct()
+        return qs
 
     def create(self, request, *args, **kwargs):
+        from .entitlement import require_entitlement
+
         payload = TemplateRolloutCreateSerializer(data=request.data)
         payload.is_valid(raise_exception=True)
-        org_ids = self._accessible_org_ids()
+        org_ids = self._accessible_org_ids(for_write=True)
         version = get_object_or_404(
             LibraryTemplateVersion.objects.filter(library__organization_id__in=org_ids),
             pk=payload.validated_data["source_version"],
         )
+        require_entitlement(version.library.organization)
         region = None
+        token = _api_token(request)
+        if token is not None and payload.validated_data["scope"] == RolloutScope.ORGANIZATION:
+            raise DRFPermissionDenied(
+                "Location-bound API tokens cannot launch organization-wide rollouts."
+            )
         if payload.validated_data["scope"] == RolloutScope.REGION:
             region = get_object_or_404(
                 Region.objects.filter(organization_id__in=org_ids),
                 pk=payload.validated_data.get("region"),
             )
+            if token is not None:
+                # A region rollout fans out to every site in the region; a
+                # location-bound token must not be able to mutate sister venues.
+                if region.locations.exclude(pk=token.location_id).exists():
+                    raise DRFPermissionDenied(
+                        "Location-bound API tokens cannot roll out to other locations."
+                    )
+                if not region.locations.filter(pk=token.location_id).exists():
+                    raise DRFPermissionDenied(
+                        "Location-bound API tokens can only roll out within their location's region."
+                    )
         rollout = request_template_rollout(
             actor=request.user,
             source_version=version,
@@ -611,6 +791,48 @@ class TemplateRolloutViewSet(
         )
 
 
+class AnalyticsWindowSerializer(serializers.Serializer):
+    start = serializers.CharField()
+    end = serializers.CharField()
+    business_start = serializers.CharField()
+    business_end = serializers.CharField()
+
+
+class AnalyticsScorecardSerializer(serializers.Serializer):
+    location_id = serializers.IntegerField()
+    location_name = serializers.CharField()
+    window = AnalyticsWindowSerializer()
+    tasks = serializers.DictField(child=serializers.JSONField())
+    evidence = serializers.DictField(child=serializers.JSONField())
+    standards = serializers.DictField(child=serializers.JSONField())
+    incidents = serializers.DictField(child=serializers.JSONField())
+    corrective_actions = serializers.DictField(child=serializers.JSONField())
+    shift_overrides = serializers.DictField(child=serializers.JSONField())
+    compliance_score = serializers.FloatField(allow_null=True)
+
+
+class AnalyticsListSerializer(serializers.Serializer):
+    count = serializers.IntegerField()
+    results = AnalyticsScorecardSerializer(many=True)
+
+
+@extend_schema_view(
+    list=extend_schema(
+        responses=AnalyticsListSerializer,
+        operation_id="analytics_list",
+    ),
+    retrieve=extend_schema(
+        responses=AnalyticsScorecardSerializer,
+        operation_id="analytics_retrieve",
+        parameters=[
+            OpenApiParameter(
+                name="id",
+                type=OpenApiTypes.INT,
+                location=OpenApiParameter.PATH,
+            ),
+        ],
+    ),
+)
 class AnalyticsViewSet(viewsets.ViewSet):
     """Location compliance & operations scorecards.
 
@@ -621,6 +843,7 @@ class AnalyticsViewSet(viewsets.ViewSet):
 
     permission_classes = [HasScope]
     required_scope_map = {"read": ApiScope.READ_ANALYTICS}
+    serializer_class = AnalyticsScorecardSerializer
 
     def _window(self, request):
         since = request.query_params.get("since")
@@ -646,17 +869,119 @@ class AnalyticsViewSet(viewsets.ViewSet):
 
     def list(self, request):
         window = self._window(request)
-        cards = rollup(accessible_locations(request.user), window=window)
+        cards = rollup(scoped_locations(request), window=window)
         return Response({"count": len(cards), "results": cards})
 
     def retrieve(self, request, pk=None):
-        location = get_object_or_404(accessible_locations(request.user), pk=pk)
+        location = get_object_or_404(scoped_locations(request), pk=pk)
         require_member(request.user, location)
         return Response(location_scorecard(location, window=self._window(request)))
 
 
+class CertificationSerializer(serializers.ModelSerializer):
+    state = serializers.SerializerMethodField()
+    user_name = serializers.CharField(source="user.username", read_only=True)
+    type_name = serializers.CharField(source="certification_type.name", read_only=True)
+
+    class Meta:
+        model = Certification
+        fields = [
+            "id", "user", "user_name", "certification_type", "type_name",
+            "issued_at", "expires_at", "reference", "revoked_at", "state", "created_at",
+        ]
+        read_only_fields = ["id", "revoked_at", "state", "created_at"]
+
+    @extend_schema_field(OpenApiTypes.STR)
+    def get_state(self, obj):
+        return obj.state()
+
+
+class CertificationViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.CreateModelMixin,
+    viewsets.GenericViewSet,
+):
+    """Team credentials, org-scoped. Create records a cert; expiry defaults from
+    the certification type."""
+
+    serializer_class = CertificationSerializer
+    permission_classes = [HasScope]
+    required_scope_map = {
+        "read": ApiScope.READ_CERTIFICATIONS,
+        "write": ApiScope.WRITE_CERTIFICATIONS,
+    }
+
+    def _org_ids(self, *, for_write: bool = False):
+        return scoped_locations(self.request, for_write=for_write).values_list(
+            "organization_id", flat=True
+        )
+
+    def get_queryset(self):
+        for_write = getattr(self, "action", None) in {"create", "revoke"}
+        qs = (
+            Certification.objects.filter(
+                organization_id__in=self._org_ids(for_write=for_write)
+            )
+            .select_related("user", "certification_type", "organization")
+            .order_by("-issued_at")
+        )
+        token = _api_token(self.request)
+        if token is not None:
+            # Location-bound tokens only see credentials of people at that site.
+            qs = qs.filter(
+                user__memberships__location_id=token.location_id,
+                user__memberships__is_active=True,
+            ).distinct()
+        return qs
+
+    def create(self, request, *args, **kwargs):
+        from .entitlement import require_entitlement
+
+        cert_type = get_object_or_404(
+            CertificationType.objects.filter(
+                organization_id__in=self._org_ids(for_write=True)
+            ),
+            pk=request.data.get("certification_type"),
+        )
+        require_entitlement(cert_type.organization)
+        holder_qs = get_user_model().objects.filter(
+            memberships__location__organization=cert_type.organization,
+            memberships__is_active=True,
+        )
+        token = _api_token(request)
+        if token is not None:
+            holder_qs = holder_qs.filter(memberships__location_id=token.location_id)
+        holder = get_object_or_404(holder_qs.distinct(), pk=request.data.get("user"))
+        issued = parse_date(str(request.data.get("issued_at", ""))) or timezone.localdate()
+        cert = record_certification(
+            organization=cert_type.organization,
+            actor=request.user,
+            user=holder,
+            certification_type=cert_type,
+            issued_at=issued,
+            reference=request.data.get("reference", ""),
+        )
+        return Response(self.get_serializer(cert).data, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["post"])
+    def revoke(self, request, pk=None):
+        cert = revoke_certification(self.get_object(), actor=request.user)
+        return Response(self.get_serializer(cert).data)
+
+
 class OfflineReplaySerializer(serializers.Serializer):
     mutations = OfflineMutationSerializer(many=True, allow_empty=False)
+
+
+class OfflineReplayOutcomeSerializer(serializers.Serializer):
+    status = serializers.CharField()
+    detail = serializers.CharField(required=False, allow_blank=True)
+    idempotency_key = serializers.CharField()
+
+
+class OfflineReplayResponseSerializer(serializers.Serializer):
+    results = OfflineReplayOutcomeSerializer(many=True)
 
 
 class OfflineReplayView(APIView):
@@ -673,7 +998,13 @@ class OfflineReplayView(APIView):
 
     permission_classes = [HasScope]
     required_scope_map = {"read": ApiScope.WRITE_TASKS, "write": ApiScope.WRITE_TASKS}
+    serializer_class = OfflineReplaySerializer
 
+    @extend_schema(
+        request=OfflineReplaySerializer,
+        responses={200: OfflineReplayResponseSerializer},
+        operation_id="offline_replay",
+    )
     def post(self, request):
         payload = OfflineReplaySerializer(data=request.data)
         payload.is_valid(raise_exception=True)
@@ -681,7 +1012,7 @@ class OfflineReplayView(APIView):
         results = []
         for mutation in payload.validated_data["mutations"]:
             location = get_object_or_404(
-                accessible_locations(request.user), pk=mutation["location_id"]
+                scoped_locations(request, for_write=True), pk=mutation["location_id"]
             )
             # captured_at rides at the top level of the mutation but is consumed
             # as evidence provenance, so hand it down with the rest of the body.
@@ -702,3 +1033,219 @@ class OfflineReplayView(APIView):
             outcome["idempotency_key"] = mutation["idempotency_key"]
             results.append(outcome)
         return Response({"results": results})
+
+
+# --- Labor & integrations ---------------------------------------------------
+
+
+class OnDutySlotSerializer(serializers.Serializer):
+    id = serializers.IntegerField()
+    provider = serializers.CharField()
+    external_id = serializers.CharField()
+    employee_name = serializers.CharField()
+    employee_email = serializers.EmailField(allow_blank=True)
+    role = serializers.CharField(allow_blank=True)
+    starts_at = serializers.DateTimeField()
+    ends_at = serializers.DateTimeField()
+    synced_at = serializers.DateTimeField()
+
+
+class LaborSyncSerializer(serializers.Serializer):
+    location_id = serializers.IntegerField()
+    provider = serializers.ChoiceField(
+        choices=[
+            ("seven_shifts", "7shifts"),
+            ("hotschedules", "HotSchedules"),
+            ("sling", "Sling"),
+            ("wheniwork", "When I Work"),
+            ("fake", "Fake (demo)"),
+        ]
+    )
+    window_hours = serializers.IntegerField(required=False, min_value=1, max_value=48, default=18)
+
+
+class IntegrationSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = IntegrationConnection
+        fields = [
+            "id",
+            "location",
+            "provider",
+            "status",
+            "config",
+            "last_error",
+            "last_synced_at",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "status",
+            "last_error",
+            "last_synced_at",
+            "created_at",
+            "updated_at",
+        ]
+
+
+class IntegrationUpsertSerializer(serializers.Serializer):
+    location_id = serializers.IntegerField()
+    provider = serializers.CharField(max_length=80)
+    config = serializers.DictField(required=False)
+    secrets = serializers.DictField(required=False, child=serializers.CharField(allow_blank=True))
+
+
+class LaborViewSet(viewsets.ViewSet):
+    """Labor providers (7shifts, HotSchedules, Sling, When I Work) + who's-on.
+
+    Shift OS does not schedule employees — it syncs a read-only roster from the
+    partner scheduler the venue already uses.
+    """
+
+    permission_classes = [HasScope]
+    required_scope_map = {"read": ApiScope.READ_LABOR, "write": ApiScope.WRITE_LABOR}
+
+    @extend_schema(
+        responses={200: OpenApiTypes.OBJECT},
+        operation_id="labor_providers_list",
+    )
+    def list(self, request):
+        from .labor import list_labor_providers
+
+        return Response({"providers": list_labor_providers()})
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                name="location",
+                type=OpenApiTypes.INT,
+                location=OpenApiParameter.QUERY,
+                required=True,
+            ),
+        ],
+        responses={200: OnDutySlotSerializer(many=True)},
+        operation_id="labor_on_duty",
+    )
+    @action(detail=False, methods=["get"], url_path="on-duty")
+    def on_duty(self, request):
+        from .services import on_duty_for
+
+        location_id = request.query_params.get("location")
+        if not location_id:
+            raise DRFValidationError({"location": "Required."})
+        location = get_object_or_404(scoped_locations(request), pk=location_id)
+        require_member(request.user, location)
+        rows = on_duty_for(location)
+        return Response(
+            {
+                "location_id": location.id,
+                "count": len(rows),
+                "results": [
+                    {
+                        "id": r.id,
+                        "provider": r.provider,
+                        "external_id": r.external_id,
+                        "employee_name": r.employee_name,
+                        "employee_email": r.employee_email,
+                        "role": r.role,
+                        "starts_at": r.starts_at,
+                        "ends_at": r.ends_at,
+                        "synced_at": r.synced_at,
+                    }
+                    for r in rows
+                ],
+            }
+        )
+
+    @extend_schema(
+        request=LaborSyncSerializer,
+        responses={200: OpenApiTypes.OBJECT},
+        operation_id="labor_sync",
+    )
+    @action(detail=False, methods=["post"], url_path="sync")
+    def sync(self, request):
+        from .services import sync_labor_roster
+
+        payload = LaborSyncSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        location = get_object_or_404(
+            scoped_locations(request, for_write=True),
+            pk=payload.validated_data["location_id"],
+        )
+        result = sync_labor_roster(
+            location=location,
+            actor=request.user,
+            provider=payload.validated_data["provider"],
+            window_hours=payload.validated_data.get("window_hours", 18),
+        )
+        return Response(result)
+
+
+class IntegrationViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    mixins.DestroyModelMixin,
+    viewsets.GenericViewSet,
+):
+    """Connect / disconnect labor, webhook, and POS integrations per location."""
+
+    serializer_class = IntegrationSerializer
+    permission_classes = [HasScope]
+    required_scope_map = {
+        "read": ApiScope.READ_INTEGRATIONS,
+        "write": ApiScope.WRITE_INTEGRATIONS,
+    }
+
+    def get_queryset(self):
+        for_write = getattr(self, "action", None) in {"create", "destroy", "sync"}
+        return (
+            IntegrationConnection.objects.filter(
+                location__in=scoped_locations(self.request, for_write=for_write)
+            )
+            .select_related("location")
+            .order_by("provider")
+        )
+
+    def create(self, request, *args, **kwargs):
+        from .services import upsert_integration
+
+        payload = IntegrationUpsertSerializer(data=request.data)
+        payload.is_valid(raise_exception=True)
+        location = get_object_or_404(
+            scoped_locations(request, for_write=True),
+            pk=payload.validated_data["location_id"],
+        )
+        conn = upsert_integration(
+            location=location,
+            actor=request.user,
+            provider=payload.validated_data["provider"],
+            config=payload.validated_data.get("config"),
+            secrets=payload.validated_data.get("secrets"),
+        )
+        return Response(self.get_serializer(conn).data, status=status.HTTP_201_CREATED)
+
+    def perform_destroy(self, instance):
+        require_tier(self.request.user, instance.location, CapabilityTier.MANAGER)
+        instance.delete()
+
+    @extend_schema(
+        request=LaborSyncSerializer,
+        responses={200: OpenApiTypes.OBJECT},
+        operation_id="integration_sync_labor",
+    )
+    @action(detail=True, methods=["post"])
+    def sync(self, request, pk=None):
+        """Trigger a labor roster pull for this connection (labor providers only)."""
+        from .labor import LABOR_PROVIDERS
+        from .services import sync_labor_roster
+
+        conn = self.get_object()
+        if conn.provider not in set(LABOR_PROVIDERS) | {"fake"}:
+            raise DRFValidationError({"detail": "Only labor providers support roster sync."})
+        result = sync_labor_roster(
+            location=conn.location,
+            actor=request.user,
+            provider=conn.provider,
+            window_hours=int(request.data.get("window_hours") or 18),
+        )
+        return Response(result)

@@ -16,10 +16,9 @@ AUTH_SCHEME = "Bearer"
 
 
 def client_ip(request) -> str | None:
-    forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.META.get("REMOTE_ADDR")
+    from .client_ip import client_ip as _client_ip
+
+    return _client_ip(request)
 
 
 class ApiTokenAuthentication(authentication.BaseAuthentication):
@@ -62,6 +61,12 @@ class ApiTokenAuthentication(authentication.BaseAuthentication):
         if not token.is_active:
             raise exceptions.AuthenticationFailed(_("Invalid token."))
         if not token.owner.is_active:
+            raise exceptions.AuthenticationFailed(_("Invalid token."))
+        # Fail closed when the owner no longer holds an active membership at
+        # the token's location (offboard / rehire must mint a new token).
+        from .policies import effective_tier
+
+        if effective_tier(token.owner, token.location) is None:
             raise exceptions.AuthenticationFailed(_("Invalid token."))
 
         token.mark_used(ip=client_ip(request))

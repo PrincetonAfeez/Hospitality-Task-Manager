@@ -22,7 +22,6 @@ from shifts.models import (
     EscalationRule,
     Location,
     Membership,
-    NotificationPolicy,
     Organization,
     RecurringRule,
     ServiceStandard,
@@ -153,12 +152,6 @@ class Command(BaseCommand):
                 name="First drinks within 7 minutes",
                 version=1,
                 defaults={"threshold_seconds": 420, "station": stations["Floor"]},
-            )
-            NotificationPolicy.objects.get_or_create(
-                organization=org,
-                location=location,
-                name="Default floor policy",
-                defaults={"rules": {"overdue_escalation_minutes": 15, "quiet_hours": False}},
             )
             DataRetentionPolicy.objects.get_or_create(organization=org, location=location)
 

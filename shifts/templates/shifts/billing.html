@@ -1,0 +1,134 @@
+{% extends "shifts/base.html" %}
+{% block title %}Billing · Shift OS{% endblock %}
+{% block content %}
+<section class="billing">
+  <div class="section-head">
+    <div>
+      {% if organization %}
+        <p class="eyebrow">{{ organization.name }}</p>
+      {% endif %}
+      <h1>Billing</h1>
+    </div>
+  </div>
+
+  {% if organizations and organizations|length > 1 %}
+    <section class="panel">
+      <h2>Choose a restaurant</h2>
+      <p class="subtle">You own more than one organization. Pick which billing account to manage.</p>
+      <ul class="compact-list">
+        {% for org in organizations %}
+          <li class="compact-row">
+            <strong>{{ org.name }}</strong>
+            <a class="button" href="{% url 'billing' %}?organization={{ org.id }}">Manage</a>
+          </li>
+        {% endfor %}
+      </ul>
+    </section>
+  {% endif %}
+
+  {% if organization %}
+  <section class="panel">
+    {% if subscription %}
+      <div class="compact-list">
+        <div class="compact-row"><strong>Plan</strong><span>{% if current_plan %}{{ current_plan.name }}{% else %}{{ subscription.plan|capfirst }}{% endif %}</span></div>
+        <div class="compact-row"><strong>Status</strong><span class="chip-{{ subscription.status }}">{{ subscription.get_status_display }}</span></div>
+        <div class="compact-row"><strong>Seats</strong><span>{{ seats }} active member{{ seats|pluralize }}</span></div>
+        <div class="compact-row"><strong>This period</strong><span>{{ amount_display }}</span></div>
+        {% if subscription.status == "trialing" %}
+          <div class="compact-row"><strong>Trial ends</strong><span>{{ subscription.trial_ends_at|date:"M j, Y" }} ({{ subscription.trial_days_left }} days left)</span></div>
+        {% endif %}
+        {% if billing_uses_fake and subscription.has_payment_method %}
+          <div class="compact-row"><strong>Card</strong><span>{{ subscription.card_brand|capfirst }} ···· {{ subscription.card_last4 }}</span></div>
+        {% endif %}
+      </div>
+
+      {% if subscription.status == "active" %}
+        <p class="subtle">You're subscribed. Thank you for supporting the kitchen.</p>
+        <div class="button-row">
+          {% if billing_uses_fake %}
+            <a class="button" href="{% url 'billing_payment' %}?organization={{ organization.id }}">Update card</a>
+          {% else %}
+            <a class="button" href="{% url 'billing_checkout' %}?organization={{ organization.id }}">Manage payment</a>
+          {% endif %}
+          <form method="post" action="{% url 'billing_cancel' %}">{% csrf_token %}
+            <input type="hidden" name="organization_id" value="{{ organization.id }}">
+            <button>Cancel subscription</button>
+          </form>
+        </div>
+      {% else %}
+        {% if billing_uses_fake %}
+          <a class="button primary" href="{% url 'billing_payment' %}?organization={{ organization.id }}">
+            {% if subscription.status == "past_due" %}Update card & pay{% else %}Subscribe — {{ price_display }}{% endif %}
+          </a>
+        {% else %}
+          <a class="button primary" href="{% url 'billing_checkout' %}?organization={{ organization.id }}">
+            {% if subscription.status == "past_due" %}Update payment{% else %}Subscribe — {{ price_display }}{% endif %}
+          </a>
+        {% endif %}
+      {% endif %}
+    {% else %}
+      <p class="subtle">No subscription on file.</p>
+      {% if billing_uses_fake %}
+        <a class="button primary" href="{% url 'billing_payment' %}?organization={{ organization.id }}">Subscribe — {{ price_display }}</a>
+      {% else %}
+        <a class="button primary" href="{% url 'billing_checkout' %}?organization={{ organization.id }}">Subscribe — {{ price_display }}</a>
+      {% endif %}
+    {% endif %}
+  </section>
+
+  {% if plans %}
+    <section class="panel">
+      <h2>Plans</h2>
+      <div class="plan-grid">
+        {% for plan in plans %}
+          <div class="plan-card{% if subscription and plan.code == subscription.plan %} plan-current{% endif %}">
+            <strong>{{ plan.name }}</strong>
+            <p class="plan-price">{{ plan.base_price_display }}<span>/mo</span></p>
+            <p class="subtle">
+              {% if plan.per_seat_cents %}Includes {{ plan.included_seats }} seat{{ plan.included_seats|pluralize }}, then {{ plan.per_seat_display }}/seat{% else %}Flat rate, all seats included{% endif %}
+            </p>
+            {% if subscription and plan.code != subscription.plan %}
+              <form method="post" action="{% url 'billing_change_plan' %}">
+                {% csrf_token %}
+                <input type="hidden" name="organization_id" value="{{ organization.id }}">
+                <input type="hidden" name="plan_code" value="{{ plan.code }}">
+                <button>Switch to {{ plan.name }}</button>
+              </form>
+            {% elif subscription and plan.code == subscription.plan %}
+              <span class="chip-active">Current</span>
+            {% endif %}
+          </div>
+        {% endfor %}
+      </div>
+    </section>
+  {% endif %}
+
+  <section class="panel">
+    <h2>Your data</h2>
+    <p class="subtle">Download everything Shift OS holds for your restaurant (GDPR/CCPA), or request permanent erasure.</p>
+    <div class="button-row">
+      <a class="button" href="{% url 'tenant_export' %}?organization={{ organization.id }}">Export my data (JSON)</a>
+      <form method="post" action="{% url 'tenant_erase_request' %}" onsubmit="return confirm('Request permanent deletion of this organization?');">
+        {% csrf_token %}
+        <input type="hidden" name="organization_id" value="{{ organization.id }}">
+        <button type="submit">Request erasure</button>
+      </form>
+    </div>
+  </section>
+
+  {% if invoices %}
+    <section class="panel">
+      <h2>Invoices</h2>
+      <div class="compact-list">
+        {% for invoice in invoices %}
+          <div class="compact-row">
+            <span>{{ invoice.created_at|date:"M j, Y" }} · {{ invoice.seats }} seat{{ invoice.seats|pluralize }}</span>
+            <span>{{ invoice.amount_display }} <span class="chip-{{ invoice.status }}">{{ invoice.get_status_display }}</span></span>
+          </div>
+        {% endfor %}
+      </div>
+    </section>
+  {% endif %}
+  {% endif %}
+</section>
+{% endblock %}

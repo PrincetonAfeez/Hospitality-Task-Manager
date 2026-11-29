@@ -1,0 +1,40 @@
+{% extends "shifts/base.html" %}
+{% block title %}Notifications · Shift OS{% endblock %}
+{% block content %}
+<section class="settings">
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">Settings</p>
+      <h1>Notifications</h1>
+    </div>
+  </div>
+
+  <section class="panel">
+    <form method="post" action="{% url 'notification_settings' %}" class="stack">
+      {% csrf_token %}
+      {% for field in form %}
+        {% if field.name == "phone_number" %}
+          <label class="field-label">
+            {{ field.label }}
+            {{ field }}
+            {% if field.help_text %}<span class="subtle">{{ field.help_text }}</span>{% endif %}
+          </label>
+        {% else %}
+          <label class="check-row">
+            {{ field }}
+            <span>
+              <strong>{{ field.label }}</strong>
+              {% if field.help_text %}<span class="subtle">{{ field.help_text }}</span>{% endif %}
+            </span>
+          </label>
+        {% endif %}
+        {% for error in field.errors %}<p class="warning-text">{{ error }}</p>{% endfor %}
+      {% endfor %}
+      <button class="primary">Save preferences</button>
+    </form>
+    {% if vapid_public_key %}
+      <p class="subtle" id="push-hint" data-vapid="{{ vapid_public_key }}">Install Shift OS as an app to enable browser push.</p>
+    {% endif %}
+  </section>
+</section>
+{% endblock %}

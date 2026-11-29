@@ -1,0 +1,29 @@
+{% extends "shifts/base.html" %}
+{% block title %}Payment · Shift OS{% endblock %}
+{% block content %}
+<section class="billing">
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">{{ organization.name }}</p>
+      <h1>Payment</h1>
+    </div>
+  </div>
+
+  <section class="panel">
+    <p class="notice">🧪 Sandbox — no real card is charged. Use <code>4242 4242 4242 4242</code> to approve, or a number ending <code>0002</code> to simulate a decline.</p>
+    <form method="post" action="{% url 'billing_payment' %}?organization={{ organization.id }}" autocomplete="off">
+      {% csrf_token %}
+      <input type="hidden" name="organization_id" value="{{ organization.id }}">
+      {% for field in form %}
+        <label class="field-row">
+          <span>{{ field.label }}</span>
+          {{ field }}
+          {% for error in field.errors %}<span class="warning-text">{{ error }}</span>{% endfor %}
+        </label>
+      {% endfor %}
+      <button class="primary">Pay {{ price_display }}</button>
+    </form>
+    <p class="subtle"><a href="{% url 'billing' %}?organization={{ organization.id }}">← Back to billing</a></p>
+  </section>
+</section>
+{% endblock %}

@@ -1,0 +1,70 @@
+{% extends "shifts/base.html" %}
+{% block title %}Certifications · Shift OS{% endblock %}
+{% block content %}
+<section class="certifications">
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">{{ location.name }}</p>
+      <h1>Team certifications</h1>
+      <p class="subtle">Food-handler cards, alcohol service, and other required credentials.</p>
+    </div>
+  </div>
+
+  {% if gaps %}
+    <section class="panel panel-alert">
+      <h2>Certification gaps ({{ gaps|length }})</h2>
+      <p class="subtle">Active team members missing a required, current credential.</p>
+      <div class="compact-list">
+        {% for gap in gaps %}
+          <div class="compact-row">
+            <strong>{{ gap.user }}</strong><span class="warning-text">{{ gap.certification_type.name }}</span>
+          </div>
+        {% endfor %}
+      </div>
+    </section>
+  {% endif %}
+
+  <div class="work-grid">
+    <section class="panel">
+      <h2>Record a certification</h2>
+      {% if cert_types %}
+        <form method="post" action="{% url 'certification_record' location.id %}" enctype="multipart/form-data" class="stack">
+          {% csrf_token %}
+          <select name="user" class="field" required>
+            <option value="">Team member…</option>
+            {% for member in members %}<option value="{{ member.id }}">{{ member }}</option>{% endfor %}
+          </select>
+          <select name="certification_type" class="field" required>
+            <option value="">Certification…</option>
+            {% for ct in cert_types %}<option value="{{ ct.id }}">{{ ct.name }}</option>{% endfor %}
+          </select>
+          <label class="checkline">Issued on <input class="field" type="date" name="issued_at"></label>
+          <input class="field" name="reference" placeholder="Certificate number (optional)">
+          <input class="field" type="file" name="file" accept="image/*,application/pdf">
+          <button class="primary">Record</button>
+        </form>
+      {% else %}
+        <p class="subtle">No certification types are defined for this organization yet (add them in the admin).</p>
+      {% endif %}
+    </section>
+
+    <section class="panel">
+      <h2>On file</h2>
+      <div class="compact-list">
+        {% for cert in certs %}
+          <div class="compact-row compact-row-stack">
+            <div>
+              <strong>{{ cert.user }}</strong>
+              <p class="subtle">{{ cert.certification_type.name }}
+                {% if cert.expires_at %} · expires {{ cert.expires_at }}{% endif %}</p>
+            </div>
+            <span class="chip-{{ cert.state }}">{{ cert.state|capfirst }}</span>
+          </div>
+        {% empty %}
+          <p class="subtle">Nothing on file yet.</p>
+        {% endfor %}
+      </div>
+    </section>
+  </div>
+</section>
+{% endblock %}

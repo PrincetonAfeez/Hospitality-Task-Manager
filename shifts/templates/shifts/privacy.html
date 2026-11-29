@@ -1,0 +1,22 @@
+{% extends "shifts/base.html" %}
+{% block title %}Privacy Policy · Shift OS{% endblock %}
+{% block content %}
+<section class="doc">
+  <h1>Privacy Policy</h1>
+  <p class="subtle">Placeholder policy. Replace with a counsel-reviewed policy before commercial launch.</p>
+
+  <h2>What we store</h2>
+  <p>Account details (name, email), your restaurant's operational records (shifts, tasks, evidence photos, incidents, corrective actions, certifications), and an audit trail of actions taken in the app.</p>
+
+  <h2>Data export &amp; deletion</h2>
+  <p>Organization owners can download a JSON export of their restaurant's records from the billing page. Permanent erasure can be requested from the same page; after verification, operators remove the organization's records, uploaded files, and audit trail (via a controlled offboarding process).</p>
+
+  <h2>Third-party processors</h2>
+  <ul>
+    <li><strong>Email</strong> — transactional email (handoffs, digests, invitations, billing notices) is delivered through your configured email provider.</li>
+    <li><strong>Payments</strong> — when the Stripe gateway is enabled, billing details are processed by Stripe; card numbers are never stored by Shift OS.</li>
+    <li><strong>AI summaries</strong> — if the Anthropic provider is enabled (<code>AI_PROVIDER=anthropic</code>), the end-of-shift snapshot (tasks, incidents, notes) is sent to Anthropic to generate a handoff briefing. With the default provider, no data leaves your deployment.</li>
+    <li><strong>Error tracking</strong> — if Sentry is configured, diagnostic error data (without personal data by default) is sent to Sentry.</li>
+  </ul>
+</section>
+{% endblock %}

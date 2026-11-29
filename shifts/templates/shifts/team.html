@@ -1,0 +1,54 @@
+{% extends "shifts/base.html" %}
+{% block title %}Team · Shift OS{% endblock %}
+{% block content %}
+<section class="team">
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">{{ location.name }}</p>
+      <h1>Team</h1>
+    </div>
+  </div>
+
+  <section class="panel">
+    <h2>Members</h2>
+    <div class="compact-list">
+      {% for member in members %}
+        <div class="compact-row">
+          <span>{{ member.user.get_username }}{% if member.title %} · {{ member.title }}{% endif %}</span>
+          <span>
+            <span class="chip">{{ member.get_capability_tier_display }}</span>
+            {% if member.user_id != request.user.id %}
+              <form method="post" action="{% url 'team_offboard' member.id %}" style="display:inline">
+                {% csrf_token %}
+                <button type="submit">Offboard</button>
+              </form>
+            {% endif %}
+          </span>
+        </div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Invite a teammate</h2>
+    <form method="post" action="{% url 'team_invite' location.id %}" class="inline-form">
+      {% csrf_token %}
+      {{ form.email }}
+      {{ form.capability_tier }}
+      <button class="primary">Send invite</button>
+    </form>
+
+    {% if invitations %}
+      <h3>Pending invitations</h3>
+      <div class="compact-list">
+        {% for invite in invitations %}
+          <div class="compact-row">
+            <span>{{ invite.email }} · {{ invite.get_capability_tier_display }} <span class="subtle">expires {{ invite.expires_at|date:"M j" }}</span></span>
+            <form method="post" action="{% url 'invite_revoke' invite.id %}">{% csrf_token %}<button>Revoke</button></form>
+          </div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  </section>
+</section>
+{% endblock %}

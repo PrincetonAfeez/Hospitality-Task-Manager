@@ -1,0 +1,38 @@
+{% extends "shifts/base.html" %}
+{% block title %}Setup · Shift OS{% endblock %}
+{% block content %}
+<section class="setup">
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">{{ location.name }}</p>
+      <h1>Get set up</h1>
+    </div>
+  </div>
+
+  <section class="panel">
+    {% if progress.complete %}
+      <p class="notice">🎉 You're all set — every setup step is done.</p>
+    {% else %}
+      <p class="subtle">{{ progress.done }} of {{ progress.total }} steps complete</p>
+      <div class="progress-track"><div class="progress-fill" style="width: {{ progress.percent }}%"></div></div>
+    {% endif %}
+
+    <ul class="setup-steps">
+      {% for step in progress.steps %}
+        <li class="setup-step{% if step.done %} step-done{% endif %}">
+          <span class="step-mark">{% if step.done %}✓{% else %}○{% endif %}</span>
+          <span>
+            {{ step.label }}
+            {% if not step.done %}
+              {% if step.key == "team" %} — <a href="{% url 'team_location' location.id %}">invite your team</a>
+              {% elif step.key == "certs" %} — <a href="{% url 'certifications' location.id %}">add a certification</a>
+              {% elif step.key == "billing" %} — <a href="{% url 'billing' %}">add a card</a>
+              {% endif %}
+            {% endif %}
+          </span>
+        </li>
+      {% endfor %}
+    </ul>
+  </section>
+</section>
+{% endblock %}

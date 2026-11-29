@@ -1,0 +1,31 @@
+{% extends "shifts/base.html" %}
+{% block title %}Region rollup · Shift OS{% endblock %}
+{% block content %}
+<section class="settings">
+  <div class="section-head">
+    <div>
+      <p class="eyebrow">Multi-location</p>
+      <h1>Region rollup</h1>
+      <p class="subtle">Compliance scores across your locations (last {{ window_days }} days), worst first.</p>
+    </div>
+  </div>
+
+  <section class="panel">
+    {% if cards %}
+      <div class="compact-list">
+        {% for card in cards %}
+          <div class="compact-row">
+            <span>
+              <strong>{{ card.location_name }}</strong>
+              <span class="subtle"> · score {{ card.compliance_score|default:"n/a" }}</span>
+            </span>
+            <a class="button" href="{% url 'shift_dashboard_location' card.location_id %}">Open</a>
+          </div>
+        {% endfor %}
+      </div>
+    {% else %}
+      <p class="subtle">No locations in your rollup yet.</p>
+    {% endif %}
+  </section>
+</section>
+{% endblock %}

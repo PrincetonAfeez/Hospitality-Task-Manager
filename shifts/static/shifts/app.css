@@ -93,6 +93,48 @@ h3 { font-size: 1rem; line-height: 1.25; }
 }
 .status-strip strong { display: block; font-size: 1.5rem; }
 .status-strip span { color: var(--muted); font-size: .85rem; }
+.roster-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin: 12px 0 18px;
+}
+.roster-block {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px 14px;
+}
+.roster-heading {
+  margin: 0 0 8px;
+  font-size: .95rem;
+}
+.roster-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.roster-list li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  align-items: baseline;
+  font-size: .9rem;
+}
+.install-banner {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 8px 16px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+.install-banner.is-visible { display: flex; }
 .work-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.4fr) minmax(360px, .75fr);
@@ -289,3 +331,39 @@ textarea.field { resize: vertical; }
 .score-note {
   max-width: 30rem;
 }
+
+/* --- Training & certifications -------------------------------------------- */
+.how-to { font-size: 0.85rem; }
+.how-to a { margin-right: 0.6rem; }
+.how-to-sop { display: inline-block; }
+.badge-alert {
+  display: inline-block;
+  min-width: 1.2rem;
+  padding: 0 0.35rem;
+  border-radius: 0.7rem;
+  background: #7a2e2e;
+  color: #ffd9d9;
+  font-size: 0.75rem;
+  text-align: center;
+}
+.chip-valid { color: #4a8; }
+.chip-expiring { color: #d98a4b; }
+.chip-expired, .chip-revoked { color: #c66; }
+
+/* --- Billing & onboarding ------------------------------------------------- */
+.trial-banner {
+  background: #1f2d24;
+  color: #cfe;
+  padding: 0.5rem 1rem;
+  border-radius: 6px;
+  margin-bottom: 1rem;
+  font-size: 0.9rem;
+}
+.trial-banner a { color: #9fe; text-decoration: underline; }
+.auth-shell { max-width: 26rem; margin: 3rem auto; padding: 0 1.25rem; }
+.field-label { display: block; margin-bottom: 0.75rem; }
+.field-label .field { margin-top: 0.25rem; }
+.chip-trialing { color: #d98a4b; }
+.chip-active { color: #4a8; }
+.chip-past_due { color: #d98a4b; }
+.chip-canceled { color: #c66; }

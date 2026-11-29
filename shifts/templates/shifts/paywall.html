@@ -1,0 +1,21 @@
+{% extends "shifts/base.html" %}
+{% block title %}Trial ended · Shift OS{% endblock %}
+{% block content %}
+<section class="auth-shell">
+  <h1>Your trial has ended</h1>
+  <p class="subtle">
+    {% if location %}{{ location.name }}{% elif organization %}{{ organization.name }}{% else %}This restaurant{% endif %}'s free trial is over
+    {% if subscription.status == "canceled" %}and the subscription was canceled{% endif %}.
+    {% if is_owner %}
+      Subscribe to keep running your shifts.
+    {% else %}
+      Ask an owner to update billing to restore access.
+    {% endif %}
+  </p>
+  {% if is_owner %}
+    <a class="button primary" href="{% url 'billing' %}{% if organization %}?organization={{ organization.id }}{% endif %}">Go to billing</a>
+  {% else %}
+    <a class="button" href="{% url 'shift_dashboard' %}">Back</a>
+  {% endif %}
+</section>
+{% endblock %}

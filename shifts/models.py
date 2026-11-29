@@ -23,6 +23,7 @@ from .enums import (
     AuditVerb,
     AvailabilityState,
     CapabilityTier,
+    CertificationState,
     ConflictKind,
     CorrectiveActionKind,
     CorrectiveActionSource,
@@ -35,6 +36,7 @@ from .enums import (
     ImportSource,
     IncidentCategory,
     IntegrationStatus,
+    InvoiceStatus,
     LogCategory,
     NotificationVerb,
     OutboxState,
@@ -47,8 +49,10 @@ from .enums import (
     RunState,
     ShiftKind,
     ShiftState,
+    SubscriptionStatus,
     TaskPhase,
     TaskState,
+    TrainingResourceKind,
     Visibility,
 )
 
@@ -93,6 +97,196 @@ class Organization(TimeStamped):
 
     def __str__(self) -> str:
         return self.name
+
+
+class Plan(TimeStamped):
+    """A priced subscription tier in the catalog.
+
+    Pricing is a flat monthly base plus a per-seat charge over an included
+    allotment -- enough to express "Starter: $29 + 5 seats" and "Pro: $49 +
+    unlimited-ish" without a general metering engine. Amounts are in integer
+    cents to keep money exact; a seat is one active member of the restaurant.
+    """
+
+    code = models.SlugField(max_length=40, unique=True)
+    name = models.CharField(max_length=80)
+    base_price_cents = models.PositiveIntegerField(default=0)
+    per_seat_cents = models.PositiveIntegerField(default=0)
+    included_seats = models.PositiveIntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["base_price_cents", "name"]
+
+    def __str__(self) -> str:
+        return self.name
+
+    def price_cents(self, seats: int) -> int:
+        """Total for a billing period at ``seats`` active members."""
+        billable = max(0, seats - self.included_seats)
+        return self.base_price_cents + billable * self.per_seat_cents
+
+    @property
+    def base_price_display(self) -> str:
+        return f"${self.base_price_cents / 100:.0f}"
+
+    @property
+    def per_seat_display(self) -> str:
+        return f"${self.per_seat_cents / 100:.0f}"
+
+
+class Subscription(TimeStamped):
+    """One restaurant's plan and billing state.
+
+    OneToOne with the organization -- for an independent operator, org = one
+    restaurant = one subscription. Gating is deliberately opt-in: an org with no
+    Subscription row is never blocked, so internal/legacy tenants keep working.
+    A self-serve signup always creates one (trialing).
+    """
+
+    organization = models.OneToOneField(
+        Organization, on_delete=models.CASCADE, related_name="subscription"
+    )
+    plan = models.CharField(max_length=40, default="pro")
+    status = models.CharField(
+        max_length=20, choices=SubscriptionStatus.choices, default=SubscriptionStatus.TRIALING
+    )
+    trial_ends_at = models.DateTimeField(null=True, blank=True)
+    current_period_end = models.DateTimeField(null=True, blank=True)
+    canceled_at = models.DateTimeField(null=True, blank=True)
+    gateway_customer_id = models.CharField(max_length=120, blank=True)
+    gateway_subscription_id = models.CharField(max_length=120, blank=True)
+    # Simulated payment method on file. We deliberately store only the display
+    # tail (brand + last four), never a full PAN -- the fake gateway is the only
+    # thing that ever sees the number, and even it does not persist it.
+    card_brand = models.CharField(max_length=20, blank=True)
+    card_last4 = models.CharField(max_length=4, blank=True)
+    # How many consecutive failed collection attempts have accrued; reset to 0 on
+    # any successful charge. Drives the dunning cadence and eventual cancellation.
+    dunning_attempts = models.PositiveSmallIntegerField(default=0)
+
+    def __str__(self) -> str:
+        return f"{self.organization} · {self.get_status_display()}"
+
+    @property
+    def has_payment_method(self) -> bool:
+        return bool(self.card_last4)
+
+    def plan_detail(self):
+        """The catalog :class:`Plan` for this subscription's plan code, if any.
+
+        ``plan`` stays a plain code string (back-compatible with the flat trial
+        subscription that predates the catalog); the priced definition lives in
+        the catalog and is resolved here on demand."""
+        return Plan.objects.filter(code=self.plan).first()
+
+    def trial_days_left(self, now=None) -> int | None:
+        if self.status != SubscriptionStatus.TRIALING or self.trial_ends_at is None:
+            return None
+        now = now or timezone.now()
+        return max(0, (self.trial_ends_at - now).days)
+
+    def is_blocking(self, now=None) -> bool:
+        """Whether access should be gated behind a paywall right now.
+
+        Only ``active`` and an unexpired ``trialing`` grant access. Unknown or
+        Stripe-native statuses (incomplete, unpaid, paused, …) block.
+        """
+        now = now or timezone.now()
+        if self.status == SubscriptionStatus.ACTIVE:
+            return False
+        if self.status == SubscriptionStatus.TRIALING:
+            # Fail closed when no end is known; prefer trial_ends_at, else period.
+            end = self.trial_ends_at or self.current_period_end
+            if end is None:
+                return True
+            return end < now
+        if self.status == SubscriptionStatus.PAST_DUE:
+            # A short grace period after a failed payment before locking out.
+            # Missing period end = no grace (fail closed); invoice webhooks that
+            # omit the field must not leave the tenant permanently unlocked.
+            grace = self.current_period_end
+            if grace is None:
+                return True
+            return grace + timedelta(days=7) < now
+        # canceled, and any unmapped/foreign status written by a webhook.
+        return True
+
+
+class BillingEvent(TimeStamped):
+    """An audited record of a gateway webhook, idempotent on the event id."""
+
+    organization = models.ForeignKey(
+        Organization, on_delete=models.SET_NULL, null=True, blank=True, related_name="billing_events"
+    )
+    gateway_event_id = models.CharField(max_length=200)
+    event_type = models.CharField(max_length=120)
+    payload = models.JSONField(default=dict, blank=True)
+    processed = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["gateway_event_id"],
+                condition=~models.Q(gateway_event_id=""),
+                name="uniq_billing_event_id",
+            )
+        ]
+
+
+class Invoice(TimeStamped):
+    """One billing period's charge for a subscription.
+
+    Seats and amount are snapshotted at issue time so a later change in the
+    restaurant's headcount never rewrites history. Status walks OPEN -> PAID or
+    OPEN -> FAILED; ``attempts`` counts collection tries for the dunning cadence.
+    """
+
+    organization = models.ForeignKey(
+        Organization, on_delete=models.CASCADE, related_name="invoices"
+    )
+    subscription = models.ForeignKey(
+        Subscription, on_delete=models.CASCADE, related_name="invoices"
+    )
+    plan_code = models.CharField(max_length=40, blank=True)
+    period_start = models.DateTimeField()
+    period_end = models.DateTimeField()
+    seats = models.PositiveIntegerField(default=0)
+    amount_cents = models.PositiveIntegerField(default=0)
+    status = models.CharField(
+        max_length=10, choices=InvoiceStatus.choices, default=InvoiceStatus.OPEN
+    )
+    attempts = models.PositiveSmallIntegerField(default=0)
+    paid_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["subscription", "status"])]
+
+    def __str__(self) -> str:
+        return f"Invoice {self.pk} · {self.get_status_display()}"
+
+    @property
+    def amount_display(self) -> str:
+        return f"${self.amount_cents / 100:.2f}"
+
+
+class Payment(TimeStamped):
+    """A single (simulated) collection attempt against an invoice."""
+
+    invoice = models.ForeignKey(Invoice, on_delete=models.CASCADE, related_name="payments")
+    amount_cents = models.PositiveIntegerField(default=0)
+    succeeded = models.BooleanField(default=False)
+    card_brand = models.CharField(max_length=20, blank=True)
+    card_last4 = models.CharField(max_length=4, blank=True)
+    failure_reason = models.CharField(max_length=80, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self) -> str:
+        return f"Payment {self.pk} · {'ok' if self.succeeded else 'failed'}"
 
 
 class TenantScoped(TimeStamped):
@@ -326,6 +520,99 @@ class Membership(TenantScoped):
         return f"{self.user} @ {self.location}"
 
 
+class Invitation(TenantScoped):
+    """A pending offer to join a location's team at a given tier.
+
+    The accept link carries ``prefix.secret``; only a SHA-256 digest of the
+    secret is stored (same shape as ``ApiToken``). Single-use and time-boxed --
+    accepting stamps ``accepted_at`` and revoking stamps ``revoked_at``. Scoped
+    to one location, matching the independent-restaurant model.
+    """
+
+    PREFIX_LENGTH = 8
+
+    location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="invitations")
+    email = models.EmailField()
+    capability_tier = models.PositiveSmallIntegerField(
+        choices=CapabilityTier.choices, default=CapabilityTier.STAFF
+    )
+    token_prefix = models.CharField(max_length=16, unique=True)
+    token_hash = models.CharField(max_length=64)
+    invited_by = models.ForeignKey(
+        USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="sent_invitations"
+    )
+    expires_at = models.DateTimeField()
+    accepted_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["location", "accepted_at"])]
+
+    def __str__(self) -> str:
+        return f"invite<{self.email} @ {self.location}>"
+
+    @staticmethod
+    def _digest(secret: str) -> str:
+        return hashlib.sha256(secret.encode()).hexdigest()
+
+    @classmethod
+    def mint_secret(cls) -> tuple[str, str, str]:
+        """Return ``(prefix, secret, digest)``. Only the digest is persisted."""
+        prefix = secrets.token_hex(cls.PREFIX_LENGTH // 2)
+        secret = secrets.token_urlsafe(32)
+        return prefix, secret, cls._digest(secret)
+
+    @classmethod
+    def raw_token(cls, prefix: str, secret: str) -> str:
+        return f"{prefix}.{secret}"
+
+    def matches(self, secret: str) -> bool:
+        return secrets.compare_digest(self.token_hash, self._digest(secret))
+
+    @classmethod
+    def lookup_raw(cls, raw: str):
+        """Resolve a URL token to an Invitation, or None.
+
+        Accepts ``prefix.secret``. Legacy plaintext rows (pre-hash migration)
+        are looked up by hashing the entire string when no ``.`` is present.
+        """
+        if not raw:
+            return None
+        if "." in raw:
+            prefix, _sep, secret = raw.partition(".")
+            if not prefix or not secret:
+                return None
+            invite = cls.objects.select_related("location", "organization").filter(
+                token_prefix=prefix
+            ).first()
+            if invite is None or not invite.matches(secret):
+                return None
+            return invite
+        # Legacy accept links emailed before hashing shipped.
+        digest = cls._digest(raw)
+        return (
+            cls.objects.select_related("location", "organization")
+            .filter(token_hash=digest)
+            .first()
+        )
+
+    @property
+    def is_accepted(self) -> bool:
+        return self.accepted_at is not None
+
+    @property
+    def is_revoked(self) -> bool:
+        return self.revoked_at is not None
+
+    def is_expired(self, now=None) -> bool:
+        return (now or timezone.now()) >= self.expires_at
+
+    @property
+    def is_pending(self) -> bool:
+        return not self.is_accepted and not self.is_revoked and not self.is_expired()
+
+
 class RegionMembership(TimeStamped):
     """A capability tier held across every location in a region.
 
@@ -373,6 +660,79 @@ class OrganizationMembership(TimeStamped):
 
     def __str__(self) -> str:
         return f"{self.user} @ org {self.organization}"
+
+
+class CertificationType(TenantScoped):
+    """A credential an organization tracks: food-handler card, alcohol service.
+
+    ``validity_days`` sets how long a freshly-issued cert lasts (None = never
+    expires). ``is_required`` marks it as mandatory, which drives gap reporting.
+    """
+
+    name = models.CharField(max_length=160)
+    description = models.TextField(blank=True)
+    validity_days = models.PositiveIntegerField(null=True, blank=True)
+    is_required = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["organization", "name"], name="uniq_certification_type_per_org"
+            )
+        ]
+
+    def __str__(self) -> str:
+        return self.name
+
+
+class Certification(TenantScoped):
+    """A credential a person holds. Person-level and org-scoped: a food-handler
+    card is valid regardless of which site they work that night."""
+
+    user = models.ForeignKey(USER_MODEL, on_delete=models.CASCADE, related_name="certifications")
+    certification_type = models.ForeignKey(
+        CertificationType, on_delete=models.CASCADE, related_name="certifications"
+    )
+    issued_at = models.DateField()
+    expires_at = models.DateField(null=True, blank=True)
+    reference = models.CharField(max_length=120, blank=True)
+    file = models.FileField(upload_to="certs/%Y/%m/", null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    verified_by = models.ForeignKey(
+        USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="verified_certifications"
+    )
+    #: Set when an expiry warning has been sent; cleared on renewal so a renewed
+    #: cert can warn again next time it approaches expiry.
+    expiry_warned_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-issued_at"]
+        indexes = [
+            models.Index(fields=["user", "certification_type"]),
+            models.Index(fields=["expires_at"]),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.user} · {self.certification_type}"
+
+    def is_expired(self, on=None) -> bool:
+        on = on or timezone.localdate()
+        return self.expires_at is not None and self.expires_at < on
+
+    def is_valid(self, on=None) -> bool:
+        return self.revoked_at is None and not self.is_expired(on)
+
+    def state(self, on=None, warn_days: int = 30) -> str:
+        on = on or timezone.localdate()
+        if self.revoked_at is not None:
+            return CertificationState.REVOKED
+        if self.is_expired(on):
+            return CertificationState.EXPIRED
+        if self.expires_at is not None and self.expires_at <= on + timedelta(days=warn_days):
+            return CertificationState.EXPIRING
+        return CertificationState.VALID
 
 
 class ShiftTemplate(TenantScoped):
@@ -532,6 +892,48 @@ class TemplateItem(TenantScoped):
         if not self.imported_content_hash:
             return True
         return self.current_content_hash() != self.imported_content_hash
+
+
+class TrainingResource(TenantScoped):
+    """A how-to attached to checklist items: an SOP, a video, a link, a document.
+
+    Organization-scoped so one SOP can serve every location; attached to the
+    TemplateItems it explains, and surfaced on the task card so staff see how to
+    do the work, not just that it is due.
+    """
+
+    title = models.CharField(max_length=180)
+    kind = models.CharField(max_length=20, choices=TrainingResourceKind.choices)
+    url = models.URLField(blank=True)
+    file = models.FileField(upload_to="training/%Y/%m/", null=True, blank=True)
+    body = models.TextField(blank=True)
+    template_items = models.ManyToManyField(
+        TemplateItem, blank=True, related_name="resources"
+    )
+    is_active = models.BooleanField(default=True)
+    created_by = models.ForeignKey(USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
+
+    class Meta:
+        ordering = ["title"]
+
+    def __str__(self) -> str:
+        return self.title
+
+    def clean(self) -> None:
+        super().clean()
+        if self.kind in (TrainingResourceKind.VIDEO, TrainingResourceKind.LINK) and not self.url:
+            raise ValidationError({"url": "A URL is required for a video or link."})
+        if self.kind == TrainingResourceKind.TEXT and not self.body.strip():
+            raise ValidationError({"body": "Written SOPs need body text."})
+        # DOCUMENT may carry either an uploaded file or a URL to one.
+        if self.kind == TrainingResourceKind.DOCUMENT and not (self.file or self.url):
+            raise ValidationError({"file": "A document needs an uploaded file or a URL."})
+
+    @property
+    def href(self) -> str:
+        if self.file:
+            return self.file.url
+        return self.url
 
 
 class RecurringRule(TenantScoped):
@@ -1435,6 +1837,9 @@ class HandoffPacket(TenantScoped):
     snapshot = models.JSONField()
     frozen_at = models.DateTimeField(default=timezone.now)
     created_by = models.ForeignKey(USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True)
+    # A natural-language briefing generated on demand from the snapshot above.
+    ai_summary = models.TextField(blank=True)
+    ai_summary_generated_at = models.DateTimeField(null=True, blank=True)
 
     def __str__(self) -> str:
         return f"Handoff for {self.shift}"
@@ -1501,7 +1906,39 @@ class Notification(TenantScoped):
         return self.read_at is not None
 
 
+class NotificationPreference(TimeStamped):
+    """How a user wants notifications delivered.
+
+    User-level, not tenant-scoped: a person keeps one inbox across every venue
+    they work. The defaults are deliberately asymmetric — a *daily digest* is on
+    by default (so a new operator gets a morning briefing without configuring
+    anything), while *immediate* per-event email is off by default. That default
+    matters: hundreds of existing tenants have no preference row, so treating a
+    missing row as "immediate email off" keeps every prior notification path
+    silent-by-default and prevents a flood of mail the moment this ships.
+    """
+
+    user = models.OneToOneField(
+        USER_MODEL, on_delete=models.CASCADE, related_name="notification_preference"
+    )
+    email_immediate = models.BooleanField(default=False)
+    daily_digest = models.BooleanField(default=True)
+    sms_immediate = models.BooleanField(default=False)
+    push_immediate = models.BooleanField(default=True)
+    phone_number = models.CharField(max_length=32, blank=True)
+
+    def __str__(self) -> str:
+        return f"prefs<{self.user}>"
+
+
 class NotificationPolicy(TenantScoped):
+    """DEPRECATED — not evaluated at runtime.
+
+    Notifications are driven by ``notify_managers`` / ``NotificationPreference``
+    and ``EscalationRule``. Kept for existing rows only; do not add new policies
+    expecting them to fire.
+    """
+
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="notification_policies")
     name = models.CharField(max_length=160)
     rules = models.JSONField(default=dict, blank=True)
@@ -1675,9 +2112,8 @@ class ApiToken(TenantScoped):
 class IntegrationConnection(TenantScoped):
     """Credentials for an outbound provider.
 
-    NOTE: `encrypted_secrets` is only actually encrypted if a KMS-backed field
-    is configured. Until then, treat this table as sensitive at rest and keep it
-    out of exports and support views.
+    ``encrypted_secrets`` is Fernet-sealed at rest (see ``shifts.crypto``).
+    Use :meth:`secrets` to read the plaintext dict.
     """
 
     location = models.ForeignKey(Location, on_delete=models.CASCADE, related_name="integrations")
@@ -1700,6 +2136,27 @@ class IntegrationConnection(TenantScoped):
 
     def __str__(self) -> str:
         return f"{self.provider} ({self.status})"
+
+    def secrets(self) -> dict:
+        from .crypto import open_secrets
+
+        return open_secrets(self.encrypted_secrets)
+
+    def set_secrets(self, data: dict) -> None:
+        from .crypto import seal_secrets
+
+        self.encrypted_secrets = seal_secrets(data or {})
+
+    def save(self, *args, **kwargs):
+        from .crypto import SecretDecryptionError, open_secrets, seal_secrets
+
+        # Re-seal plaintext or already-sealed blobs so legacy rows upgrade on write.
+        # Fail closed if ciphertext cannot be opened — never overwrite with {}.
+        try:
+            self.encrypted_secrets = seal_secrets(open_secrets(self.encrypted_secrets))
+        except SecretDecryptionError:
+            raise
+        super().save(*args, **kwargs)
 
     def clean(self) -> None:
         super().clean()
@@ -1914,6 +2371,12 @@ class SupportAction(TenantScoped):
 
 
 class DataRetentionPolicy(TenantScoped):
+    MIN_EVIDENCE_DAYS = 30
+    MIN_MANAGER_LOG_DAYS = 90
+    MIN_AUDIT_DAYS = 365
+    MIN_EXPORTS_DAYS = 7
+    MIN_TEMPERATURE_LOG_DAYS = 30
+
     location = models.ForeignKey(
         Location, on_delete=models.CASCADE, null=True, blank=True, related_name="retention_policies"
     )
@@ -1934,6 +2397,24 @@ class DataRetentionPolicy(TenantScoped):
 
     def __str__(self) -> str:
         return f"Retention for {self.location or self.organization}"
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+
+        floors = {
+            "evidence_days": self.MIN_EVIDENCE_DAYS,
+            "manager_log_days": self.MIN_MANAGER_LOG_DAYS,
+            "audit_days": self.MIN_AUDIT_DAYS,
+            "exports_days": self.MIN_EXPORTS_DAYS,
+            "temperature_log_days": self.MIN_TEMPERATURE_LOG_DAYS,
+        }
+        errors = {}
+        for field, minimum in floors.items():
+            value = getattr(self, field)
+            if value is not None and value < minimum:
+                errors[field] = f"Must be at least {minimum} days."
+        if errors:
+            raise ValidationError(errors)
 
 
 class AppliedMutation(TenantScoped):
@@ -2025,6 +2506,22 @@ class AppendOnlyQuerySet(models.QuerySet):
         AppendOnlyQuerySet, whose delete() would refuse.
         """
         return models.QuerySet.delete(self.filter(created_at__lt=before))
+
+    def purge_for_organization(self, organization):
+        """Sanctioned removal of one organization's audit trail, for GDPR/CCPA
+        offboarding. Same escape hatch as retention: the append-only guard is a
+        safety net against accidental deletion, not a barrier to a deliberate,
+        auditable erasure request.
+
+        Matches on either the org column or the location's org, so an event tied
+        only to a location (org left null) is still cleared -- otherwise the
+        location's own delete would trip its PROTECT edge."""
+        return models.QuerySet.delete(
+            self.filter(
+                models.Q(organization=organization)
+                | models.Q(location__organization=organization)
+            )
+        )
 
 
 class AuditEvent(TimeStamped):
@@ -2146,3 +2643,61 @@ class OutboxEvent(TimeStamped):
 
     def backoff_seconds(self) -> int:
         return min(2 ** self.attempts, 3600)
+
+
+class RosterAssignment(TenantScoped):
+    """A read-only work block synced from an external labor scheduler.
+
+    Shift OS does not own employee scheduling — these rows power the dashboard
+    "who's on tonight" strip and labor API for 7shifts / HotSchedules / Sling /
+    When I Work (and CSV roster imports).
+    """
+
+    location = models.ForeignKey(
+        Location, on_delete=models.CASCADE, related_name="roster_assignments"
+    )
+    provider = models.CharField(max_length=40)
+    external_id = models.CharField(max_length=120)
+    employee_name = models.CharField(max_length=160)
+    employee_email = models.EmailField(blank=True)
+    role = models.CharField(max_length=120, blank=True)
+    starts_at = models.DateTimeField()
+    ends_at = models.DateTimeField()
+    raw = models.JSONField(default=dict, blank=True)
+    synced_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["starts_at", "employee_name"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["location", "provider", "external_id"],
+                name="uniq_roster_external_per_location",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["location", "starts_at", "ends_at"]),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.employee_name} ({self.provider})"
+
+
+class PushSubscription(TimeStamped):
+    """A browser Web Push subscription for one user."""
+
+    user = models.ForeignKey(
+        USER_MODEL, on_delete=models.CASCADE, related_name="push_subscriptions"
+    )
+    endpoint = models.URLField(max_length=500, unique=True)
+    p256dh = models.CharField(max_length=200)
+    auth = models.CharField(max_length=100)
+    user_agent = models.CharField(max_length=240, blank=True)
+
+    def as_subscription_info(self) -> dict:
+        return {
+            "endpoint": self.endpoint,
+            "keys": {"p256dh": self.p256dh, "auth": self.auth},
+        }
+
+    def __str__(self) -> str:
+        return f"push<{self.user_id}>"
