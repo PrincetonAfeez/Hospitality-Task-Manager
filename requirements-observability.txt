@@ -1,2 +1,2 @@
 # Install when SENTRY_DSN is set.
-sentry-sdk>=2
+sentry-sdk>=2,<3
