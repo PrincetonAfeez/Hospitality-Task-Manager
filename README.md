@@ -6,12 +6,19 @@ Hospitality Task Manager built from `Hospitality Task Manager.md`: a Django + HT
 - Guarded shift and task transition methods with audit/domain/outbox side effects.
 - Transactional services shared by web, API, and Celery tasks.
 - Mobile-first HTMX dashboard for opening/running/closing work, station tasks, evidence, manager log, 86 board, incidents, and handoff.
-- DRF `/api/v1/` endpoints for locations, dashboards, tasks, task transitions, manager-log entries, notifications, corrective actions, CSV exports, and offline replay.
+- DRF `/api/v1/` endpoints for locations, dashboards, tasks, task transitions, manager-log entries, notifications, corrective actions, CSV exports, and offline replay, with a machine-readable OpenAPI schema at `/api/v1/schema/` (drf-spectacular).
 - **Corrective actions (CAPA):** incidents and standard misses auto-raise a tracked fix that is owned, due, resolved with a root cause, and independently verified (separation of duties). Overdue actions escalate. This closes the loop that left incidents and misses as terminal records.
 - **Compliance analytics & scorecards:** a per-location scorecard (task completion, on-time rate, evidence pass rate, standard misses, CAPA aging, override frequency, a directional 0–100 compliance score) over a trailing window, plus a worst-first rollup across a viewer's locations. Read-only aggregation in `shifts/analytics.py`; task windows use the venue's business date. `GET /api/v1/analytics/` (rollup) and `/api/v1/analytics/<location>/`; manager web page at `/locations/<id>/scorecard/`.
 - **Region/District hierarchy:** an org tier above Location. A `RegionMembership` (area manager) or `OrganizationMembership` (multi-region owner) grants a capability tier across every location in the region/org, without a row per site. Additive to the per-location `Membership` model, which is untouched; effective access at a location is the highest tier any source grants (see `shifts/policies.py::effective_tier`). The scorecard rollup automatically spans a regional manager's locations.
 - **Template rollout governance:** publish a `LibraryTemplateVersion` across every location in a region or organization, tracking per-location `applied`/`diverged`/`failed` (a location that locally edited an imported item is preserved, not overwritten). Authorisation is by target — the caller must hold MANAGER+ at every location the rollout touches, so an area manager clears only their region. Queued to a worker (`run_template_rollout`) like exports, so it needs a running broker in production. `POST /api/v1/rollouts/`; manager web pages at `/governance/` and `/rollouts/<id>/`.
 - **PDF compliance reports:** a dated, printable compliance record for a location over a window — scorecard metrics, corrective-action log, incidents, evidence summary, override counts — that a manager can hand to a health inspector. Pure-Python (`reportlab`, no system libraries) in `shifts/reports.py`. Instant inline download at `/locations/<id>/compliance.pdf`; also available async through the export pipeline (`ExportKind.COMPLIANCE_REPORT`).
+- **Training & certifications:** attach SOPs / videos / links (`TrainingResource`) to checklist items so staff see *how* to do a task on the card, not just that it's due. Track staff credentials (`CertificationType` / `Certification`) with expiry that defaults from the type; a twice-daily sweep warns holders and their managers before a card lapses, and required-cert *gaps* surface on the dashboard and a per-location certifications page. `GET/POST /api/v1/certifications/`; web at `/locations/<id>/certifications/`.
+- **AI shift summaries:** a manager can generate a plain-language handoff briefing from a frozen packet at the click of a button — it leads with anything blocking or unresolved and is grounded in the packet's structured snapshot (tasks, blockers, carry-forward, 86'd items, incidents), so it can never drift from what was frozen. Runs on an LLM adapter (`shifts/ai.py`): a deterministic, offline `FakeLLM` by default (no key, fully testable) and a real `AnthropicLLM` (Claude) when `AI_PROVIDER=anthropic`. Cached on the packet and regenerated only on demand.
+- **Operability baseline:** unauthenticated `GET /healthz` (liveness — dependency-free, so a slow database never triggers a restart loop) and `GET /readyz` (readiness — round-trips the database, returns 503 when it can't so a load balancer stops routing). Optional Sentry error tracking, wired only when `SENTRY_DSN` is set and `sentry-sdk` is installed (a no-op otherwise, PII off). A DB-agnostic `manage.py backup` snapshot (gzipped `dumpdata`, restorable with `loaddata`). And GDPR/CCPA offboarding: `export_tenant` (a portable JSON download of an org's records, self-serve at `/settings/export/` for owners, or `manage.py export_tenant <id>`) and `manage.py delete_tenant <id> --reason …` for erasure — which purges file blobs, clears the append-only audit trail through its sanctioned escape hatch, drops the PROTECT edges, cascades every tenant row, and removes users whose only tie was that restaurant.
+- **Team onboarding & guided setup:** an owner or manager invites teammates by email from `/team/`; each invite is a single-use, time-boxed `prefix.secret` link (`Invitation` stores only a SHA-256 digest, same shape as API tokens). Accepting at `/invite/<token>/` creates the account (a new user sets a password; an existing one is just granted the membership) and signs them in — no admin account-provisioning. A guided-setup checklist at `/setup/` computes its steps from live data (checklist built, team invited, a certification tracked, a service standard defined, a card on file), so a step ticks off the moment the underlying thing exists rather than tracking a separate flag. Owners cannot be minted by invitation, and inviting an existing member is refused.
+- **Notification delivery:** notifications no longer die in the database. A daily digest (`send_daily_digests`, one beat job) emails each user a morning briefing of their unread notifications, overdue corrective actions, open incidents, and — for managers — certification gaps, rolled up across every location they can reach. Urgent verbs (escalations, expiring certs) can also email the moment they happen, but that is **opt-in** (`NotificationPreference.email_immediate`, default off) so the change ships silent for existing tenants; the immediate send is deferred to `transaction.on_commit` and best-effort, never able to roll back a shift write. Per-user preferences at `/settings/notifications/`. Delivery uses the configured email backend — no new dependency.
+- **Billing & monetization:** a priced plan catalog (`Plan` — a flat base plus per-seat metering over an included allotment; seeded Starter $29 + $3/seat and flat Pro $49), seats metered from active memberships, and per-period `Invoice`/`Payment` records. A **simulated** card form (`/billing/pay/`) collects payment through the gateway adapter with no real money and no PAN stored — only brand + last four are kept, and specific test tails decline to exercise the failure path. **Dunning** runs the past-due queue on a beat: retry collection, email the owner, and cancel once `BILLING_DUNNING_MAX_ATTEMPTS` is spent; `close_billing_periods` charges lapsed periods and advances them. Everything runs on `FakeGateway` locally; Stripe remains the production boundary (real card collection goes through hosted checkout, never this form).
+- **Self-serve onboarding & billing:** a public `/signup/` stands up a whole independent restaurant in one step — user, organization, location, owner membership, a working starter checklist + today's shift, and a trialing subscription — then signs the owner in. Billing runs against a gateway adapter (`shifts/billing.py`): `FakeGateway` drives the entire trial → checkout → cancel → webhook flow locally (dev/tests), `StripeGateway` for production (`BILLING_GATEWAY=stripe`). A soft, opt-in paywall gates only orgs that actually have a `Subscription` (canceled or expired trial → paywall; trialing → banner), so subscription-less internal tenants are never locked out. Web at `/billing/`; webhook at `/billing/webhook/`.
 - Session and `Bearer` API-token authentication with per-token scopes.
 - Demo seed data for a realistic dinner service.
 
@@ -31,6 +38,30 @@ owner@example.com
 shiftos-demo
 ```
 
+## Deploy (production)
+
+`runserver` is dev-only. Production runs the WSGI app under gunicorn and the
+async pipeline under Celery — see the `Procfile`:
+
+```text
+web:     gunicorn config.wsgi --bind 0.0.0.0:$PORT --workers 3 --timeout 60
+worker:  celery -A config worker -l info
+beat:    celery -A config beat -l info
+release: python manage.py migrate --noinput
+```
+
+Set `DJANGO_ENV=production`, `SECRET_KEY`, `EMAIL_HOST`, `DATABASE_URL`
+(PostgreSQL), `REDIS_CACHE_URL`, `FIELD_ENCRYPTION_KEY`, a non-localhost
+`CELERY_BROKER_URL`, `BILLING_WEBHOOK_SECRET` (boot fails if it is left at
+the dev default), and `MEDIA_DURABLE=1` after mounting durable shared storage
+at `MEDIA_ROOT` (or wiring an object-store backend). For real payments set
+`BILLING_GATEWAY=stripe` with `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, and
+price IDs — or explicitly `BILLING_ALLOW_FAKE=1` for a non-charging deploy. Static files are served by
+whitenoise after `collectstatic`. **`MEDIA_ROOT` (evidence photos) must not be
+served from a public path** — the app streams evidence only through the
+access-controlled `/evidence/<id>/` view; a permissive `/media/` mount would
+bypass that.
+
 ## Configuration
 
 Settings are environment-driven (`django-environ`), and **production is the default posture**:
@@ -40,9 +71,16 @@ Settings are environment-driven (`django-environ`), and **production is the defa
 | `DJANGO_ENV` | `production` | `development` is the only value that permits `DEBUG=True` and relaxes cookie/HSTS/SSL settings. |
 | `SECRET_KEY` | *(required)* | Mandatory unless `DJANGO_ENV=development`. There is no insecure fallback in production. |
 | `DEBUG` | `False` | Booting with `DEBUG=True` outside development raises `ImproperlyConfigured`. |
-| `DATABASE_URL` | *(SQLite)* | **Use PostgreSQL for anything concurrent** — see below. |
-| `CELERY_BROKER_URL` | `redis://localhost:6379/0` | |
-| `EVIDENCE_MAX_BYTES` | `10485760` | Upload cap for photo evidence. Also cap the body at the reverse proxy: the app-level check trusts Content-Length. |
+| `DATABASE_URL` | *(SQLite)* | **PostgreSQL required in production.** Use for anything concurrent — see below. |
+| `CELERY_BROKER_URL` | `redis://localhost:6379/0` | **Required non-localhost in production.** |
+| `EVIDENCE_MAX_BYTES` | `10485760` | Upload cap for photo evidence. Enforced by size-limited upload handlers and Content-Length pre-check; still cap the body at the reverse proxy. |
+| `REDIS_CACHE_URL` | — | **Required in production.** Shared cache for rate limits across gunicorn workers. |
+| `FIELD_ENCRYPTION_KEY` | — | **Required in production.** Fernet key for `IntegrationConnection` secrets (`Fernet.generate_key()`). |
+| `BILLING_GATEWAY` | `fake` | Production refuses `fake` unless `BILLING_ALLOW_FAKE=1`. Stripe needs secret, webhook secret, and price IDs. |
+| `PUBLIC_BASE_URL` | localhost | **Required non-localhost in production.** Used for invitation / ops email links. |
+| `MEDIA_DURABLE` | `false` (dev/tests) | **`1` required in production** after durable `MEDIA_ROOT` / object-store is mounted. Boot fails closed without it. |
+| `OPS_ALERT_EMAIL` | — | Inbox for GDPR erasure requests (falls back to `DEFAULT_FROM_EMAIL`). |
+| `NUM_PROXIES` | `0` | Trusted reverse-proxy hop count for client IP. Fail closed to `REMOTE_ADDR` if the XFF chain is too short. |
 | `EVIDENCE_MAX_PIXELS` | `50000000` | Decompression-bomb ceiling: a small file can declare a huge canvas. |
 | `WEBHOOK_TIMEOUT_SECONDS` | `5.0` | Outbox delivery timeout; `drain_outbox` runs every 30s. |
 | `EMAIL_HOST` | *(required in production)* | Handoff dispatch sends mail; boot fails without it unless `EMAIL_BACKEND` is set explicitly. Dev prints to the console. |
@@ -57,7 +95,7 @@ only serialised on PostgreSQL; SQLite is for local development only.
 
 ## Background jobs
 
-Celery beat drives six jobs (`config/settings.py::CELERY_BEAT_SCHEDULE`):
+Celery beat drives the scheduled jobs (`config/settings.py::CELERY_BEAT_SCHEDULE`):
 
 | Job | Interval | Purpose |
 | --- | --- | --- |
@@ -67,6 +105,9 @@ Celery beat drives six jobs (`config/settings.py::CELERY_BEAT_SCHEDULE`):
 | `drain_outbox` | 30 s | Publish `OutboxEvent` rows with backoff. |
 | `sweep_escalations` | 2 min | Fire `EscalationRule` crossings, honouring quiet hours. |
 | `apply_retention_policies` | daily | Purge data past its `DataRetentionPolicy` window. |
+| `send_daily_digests` | daily (`DIGEST_HOUR`) | Email each user their operational briefing. |
+| `close_billing_periods` | daily | Charge active subscriptions whose period has ended. |
+| `run_dunning` | daily | Retry past-due collections; notify and eventually cancel. |
 | `build_export` | on demand | Render a queued `ExportRun` off the request path. |
 
 ```powershell
@@ -81,10 +122,10 @@ CI (`.github/workflows/ci.yml`) runs all of this on every push, **against both S
 ```powershell
 python -m ruff check .
 python manage.py makemigrations --check --dry-run
-python -m pytest                      # 202 tests, coverage gate at 80%
+python -m pytest                      # full suite, coverage gate at 80%
 DATABASE_URL=postgres://... python -m pytest   # and again on the real database
-DJANGO_ENV=production SECRET_KEY=... EMAIL_HOST=... python manage.py check --deploy --fail-level WARNING
-DJANGO_ENV=production SECRET_KEY=... EMAIL_HOST=... python manage.py collectstatic --noinput
+DJANGO_ENV=production SECRET_KEY=... EMAIL_HOST=... DATABASE_URL=postgres://... REDIS_CACHE_URL=redis://... CELERY_BROKER_URL=redis://broker:6379/0 FIELD_ENCRYPTION_KEY=... BILLING_ALLOW_FAKE=1 MEDIA_DURABLE=1 python manage.py check --deploy --fail-level WARNING
+DJANGO_ENV=production SECRET_KEY=... EMAIL_HOST=... DATABASE_URL=postgres://... REDIS_CACHE_URL=redis://... CELERY_BROKER_URL=redis://broker:6379/0 FIELD_ENCRYPTION_KEY=... BILLING_ALLOW_FAKE=1 MEDIA_DURABLE=1 python manage.py collectstatic --noinput
 ```
 
 Two CI choices are deliberate, and both exist because a green suite lied:
@@ -103,13 +144,34 @@ Two CI choices are deliberate, and both exist because a green suite lied:
   withhold `DELETE` on that table from the application's database role. The only
   sanctioned removal path is `AuditEvent.objects.purge_for_retention()`, used by the
   retention job.
-- **Integration secrets.** `IntegrationConnection.encrypted_secrets` is only encrypted if
-  a KMS-backed field is configured. Until then, treat that table as sensitive at rest.
+- **Integration secrets.** `IntegrationConnection.encrypted_secrets` is Fernet-sealed
+  at rest (`shifts/crypto.py`). Set `FIELD_ENCRYPTION_KEY` in production; a wrong or
+  rotated key fails closed rather than wiping ciphertext.
 - **Service worker.** Rendered by a view at `/sw.js`, not served from `/static/`: a
   worker's scope is capped by its own path, and the precache list must resolve to the
   same hashed URLs the pages request. Caches static assets only, never navigations. Do
   not add credentialed responses — a shared floor tablet would serve one user's dashboard
   to the next.
+- **Backup & restore.** `manage.py backup` writes a gzipped `dumpdata`
+  snapshot plus a sibling `*.media.tar.gz` when `MEDIA_ROOT` has files; it
+  snapshots `auth.User` too (password hashes, emails), so the files must be
+  written to an access-controlled path and encrypted before they leave the
+  host. **Restore** into an empty database is `gunzip -c backup.json.gz |
+  python manage.py loaddata --format=json -` after `migrate`, then
+  `tar -xzf backup.media.tar.gz -C /` (or extract `media/` over `MEDIA_ROOT`).
+  This portable snapshot is a floor; for point-in-time recovery rely on the
+  database provider's physical backups, and rehearse the restore on a scratch
+  database before you need it. See `docs/DISASTER_RECOVERY.md` for RTO/RPO.
+- **Incident response.** `/readyz` is the readiness signal to wire a monitor to;
+  page a human on sustained failure. Errors surface in Sentry when `SENTRY_DSN`
+  is set (and `sentry-sdk` is installed — production fails closed if the DSN is
+  set without the package), and every log line carries an `X-Request-ID` for
+  correlation. On-call ownership and status communications: see
+  `docs/INCIDENT_RESPONSE.md`.
+- **Durable media.** Production requires `MEDIA_DURABLE=1` after mounting a
+  shared/persistent volume at `MEDIA_ROOT` (or wiring an object-store backend
+  into `STORAGES['default']`). Ephemeral container disks lose evidence on
+  redeploy.
 - **Retention deletes blobs, not just rows.** `FileField` never removes the underlying
   file on delete, so `apply_retention_policy` purges storage explicitly. Any new
   `FileField` must be added to that sweep or its files will outlive their retention
@@ -120,19 +182,35 @@ Two CI choices are deliberate, and both exist because a green suite lied:
 - **Offline replay is scope-gated like the online path.** It performs the same writes, so
   it carries the same `required_scope_map`. Anything `/tasks/<id>/<action>/` refuses,
   `/api/v1/offline/replay/` must refuse too — there is a parity test for this.
-- **Webhook delivery is SSRF-guarded.** The destination is tenant config posted to
-  server-side, so `shifts.webhooks.validate_webhook_url` runs at delivery time (the
-  authoritative check, because `objects.create()` skips `clean()`): http(s) only, no
-  embedded credentials, and the host must not resolve to a private/loopback/link-local/
-  reserved address. The opener refuses redirects (a public URL that 302s to an internal
-  one is the classic bypass). Residual risk: a webhook domain the attacker controls could
-  DNS-rebind between check and connect — closing that fully needs socket-level IP pinning,
-  noted in `webhooks.py`.
+- **Web-surface hardening.** DRF endpoints are throttled (`1000/h` user,
+  `20/h` anon); the session-auth web views (login, signup, invite-accept,
+  payment, AI generation) are rate-limited via `shifts.ratelimit` against the
+  configured cache — **set `REDIS_CACHE_URL` in production** so the limit is
+  shared across workers (LocMem is per-process). A CSP (`script-src 'self'`,
+  `frame-ancestors 'none'`) and `Referrer-Policy`/`nosniff` are added by
+  `shifts.middleware.SecurityHeadersMiddleware`. Self-serve password reset is at
+  `/accounts/password_reset/`. Evidence photos are served only through the
+  membership-checked `/evidence/<id>/` view.
+- **Webhook delivery is SSRF-guarded and signed.** The destination is tenant config
+  posted server-side, so `shifts.webhooks.validate_webhook_url` runs at delivery
+  time (the authoritative check, because `objects.create()` skips `clean()`):
+  http(s) only, no embedded credentials, and the host must not resolve to a
+  private/loopback/link-local/reserved address. Delivery dials the validated IP
+  with the original Host header (and TLS SNI) so a DNS rebind between check and
+  connect cannot retarget the socket. A `signing_secret` on the integration is
+  **required** before any payload is sent (`X-ShiftOS-Signature`).
+- **Deploy rollback.** Prefer expand/contract migrations; destructive removals
+  in this repo use `RunPython.noop` reverse deliberately — restore from the
+  pre-deploy backup rather than `migrate` backwards across data-dropping steps.
+  Platform rollback = redeploy the previous release artifact + restore DB/media
+  if the forward migration was destructive (see `docs/DISASTER_RECOVERY.md`).
 
 ## Scope Notes
 
-The current build is a complete foundation and working operating-floor slice. Exports are
-CSV only (no PDF rendering) and are written to the configured file storage; the outbox
+The current build is a complete foundation and working operating-floor slice. Async
+operational exports are CSV (and related tabular formats) written to configured file
+storage; **compliance PDF reports** are a separate path (`shifts/reports.py`, web
+`/locations/<id>/compliance.pdf`, and `ExportKind.COMPLIANCE_REPORT`). The outbox
 posts signed JSON to connected webhook integrations, and events with no connected
 subscriber land in `NO_SUBSCRIBER` rather than `SENT`. POS/reservation imports are
 recorded verbatim without projection onto domain objects.
@@ -140,3 +218,17 @@ recorded verbatim without projection onto domain objects.
 Photo evidence is online-only: it needs a live multipart upload, so the client refuses to
 queue a completion carrying a file rather than silently losing the image. Text and numeric
 readings queue normally. See ADR 0002.
+
+**Accepted limitations (not product gaps):** single-region deploy; no SSO/SAML/SCIM
+or MFA in this release (password + session/API-token auth only — MFA is an
+accepted risk for independent-restaurant deployments); no malware/AV scanner on
+uploads (type/size/decompression checks only); no mobile native apps; English UI;
+Celery beat is a singleton by ops convention (one `beat` process in the Procfile);
+Dependabot watches `requirements.txt` ranges rather than a hashed lockfile;
+provider physical DB backups are the PITR path — `manage.py backup` is the
+portable floor; platform buildpacks/Procfile deploy (no first-party Dockerfile);
+exhausted Celery tasks surface via logs/Sentry plus the PENDING reconcile sweep
+rather than a separate DLQ product; APM/slow-query and queue-depth monitors are
+wired at the host/provider layer; signup may reveal that an email is already
+registered; GDPR JSON export caps very large audit histories and references
+evidence by storage path (blobs travel with the media backup).
