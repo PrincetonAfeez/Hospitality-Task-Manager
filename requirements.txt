@@ -3,7 +3,7 @@ djangorestframework>=3.17,<3.18
 # Machine-readable OpenAPI schema at /api/v1/schema/.
 drf-spectacular>=0.28,<0.29
 celery>=5.6,<5.7
-redis>=6.4,<7
+redis>=8.2.0,<9
 django-redis>=5.4,<6
 psycopg[binary]>=3.2,<3.3
 dj-database-url>=3,<4
