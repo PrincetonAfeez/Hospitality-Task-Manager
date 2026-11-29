@@ -85,6 +85,24 @@ jobs:
           DJANGO_ENV: development
           DATABASE_URL: ${{ matrix.database-url }}
 
+      # Portable backup must produce a restorable artifact (U9 / ENT5).
+      - name: Backup/restore smoke (${{ matrix.label }})
+        if: matrix.label == 'sqlite'
+        run: |
+          python manage.py backup --output-dir /tmp/shiftos-restore-drill
+          python - <<'PY'
+          import gzip, glob, json, sys
+          paths = glob.glob("/tmp/shiftos-restore-drill/shiftos-*.json.gz")
+          assert paths, "no backup artifact"
+          raw = gzip.open(paths[0], "rt", encoding="utf-8").read()
+          data = json.loads(raw)
+          assert isinstance(data, list) and len(data) >= 1
+          print(f"ok: {paths[0]} rows={len(data)}")
+          PY
+        env:
+          DJANGO_ENV: development
+          DATABASE_URL: ${{ matrix.database-url }}
+
   deploy-checks:
     runs-on: ubuntu-latest
     steps:
