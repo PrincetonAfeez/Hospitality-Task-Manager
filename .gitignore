@@ -24,6 +24,11 @@ htmlcov/
 .env.*
 !.env.example
 
+# Tenant GDPR / CLI export dumps (may contain PII — never commit)
+shiftos-export*.json
+*-export-*.json
+backups/
+
 Old Scope/
 
 # AI assistant / agent tooling — keep local only, never publish
