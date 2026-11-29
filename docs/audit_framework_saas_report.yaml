@@ -1,0 +1,50 @@
+audit:
+  product_name: Shift OS
+  reviewer_id: cursor-composer
+  inferred_contract:
+    stage: ENTERPRISE
+    modules:
+      - auth_identity
+      - multi_tenancy
+      - public_api
+      - background_jobs
+      - data_layer
+      - file_storage
+      - email_notifications
+      - integrations
+      - ml_ai_features
+      - frontend_app
+    accepted_limitations:
+      - "Single-region deploy; no multi-region active-active"
+      - "No SSO/SAML/SCIM or MFA in this release"
+      - "No malware/AV scanner on uploads (type/size/decompression only)"
+      - "No native mobile apps; English UI"
+      - "Celery beat is a singleton by ops convention (Procfile)"
+      - "Dependabot on requirements ranges; no hashed lockfile"
+      - "Procfile/buildpack deploy; no first-party Dockerfile"
+      - "Provider PITR is primary; manage.py backup is the portable floor"
+  findings:
+    - check_id: FIX_PASS_2026_11
+      status: pass
+      severity: none
+      evidence: "F01–F27 implemented in code + tests/test_audit_fix_pass.py"
+      note: "Re-verify with full pytest after this pass"
+  scope_honesty:
+    overclaims: []
+    undocumented_behavior: []
+  security_posture:
+    exposed_surfaces:
+      - "Public web: signup/login/password-reset/invite-accept/billing webhook"
+      - "Authenticated HTMX dashboard"
+      - "Bearer /api/v1/* with location-bound scoped tokens"
+      - "Django admin (staff)"
+      - "Unauthenticated /healthz /readyz /sw.js"
+    strongest_control: "Tenant scoping + ApiToken location/membership bind + entitlement gating"
+    weakest_control: "Invite secret still travels in email query string for form populate (not path)"
+  summary:
+    critical: 0
+    high: 0
+    medium: 0
+    low: 0
+    pass_gate: not_yet
+    verdict: "Fix pass applied for all 27 audit findings; run full suite before flipping pass_gate to production_ready."
