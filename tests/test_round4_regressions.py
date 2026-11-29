@@ -104,6 +104,8 @@ class WebhookDeliveryTests(TestCase):
             organization=self.t.org, location=self.t.location, provider="webhook",
             status=IntegrationStatus.CONNECTED, config={"url": "https://example.com/hook"},
         )
+        self.integration.set_secrets({"signing_secret": "shh"})
+        self.integration.save()
         self.event = OutboxEvent.objects.create(
             organization=self.t.org, event_type="TaskCompleted", payload={"late": False}
         )

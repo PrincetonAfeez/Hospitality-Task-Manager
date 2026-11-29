@@ -59,14 +59,45 @@ class WebhookUrlValidationTests(TestCase):
 class WebhookRedirectTests(TestCase):
     """A public URL that 302s to an internal one is the classic SSRF bypass."""
 
-    def test_the_opener_does_not_follow_redirects(self):
-        from shifts.webhooks import webhook_opener, _NoRedirect
+    def test_delivery_does_not_follow_redirects(self):
+        """http.client returns 3xx as the status and never auto-follows."""
+        import http.client
 
-        self.assertTrue(any(isinstance(h, _NoRedirect) for h in webhook_opener.handlers))
-        # The handler returns None, which urllib treats as "do not follow".
-        self.assertIsNone(
-            _NoRedirect().redirect_request(None, None, 302, "Found", {}, "http://10.0.0.1/")
+        from shifts import webhooks
+
+        target = webhooks.ResolvedWebhook(
+            url="https://example.com/hook",
+            scheme="http",
+            host="example.com",
+            port=80,
+            path="/hook",
+            ip="93.184.216.34",
         )
+
+        class _Resp:
+            status = 302
+
+            def read(self):
+                return b""
+
+        class _Conn:
+            def __init__(self, *a, **k):
+                pass
+
+            def request(self, *a, **k):
+                return None
+
+            def getresponse(self):
+                return _Resp()
+
+            def close(self):
+                return None
+
+        with patch.object(webhooks, "validate_webhook_url", return_value=target), patch(
+            "shifts.webhooks.socket.create_connection", return_value=object()
+        ), patch.object(http.client, "HTTPConnection", _Conn):
+            status = webhooks.deliver("https://example.com/hook", b"{}", {}, 1.0)
+        self.assertEqual(status, 302)
 
 
 class IntegrationConfigValidationTests(TestCase):
@@ -110,10 +141,12 @@ class WebhookDeliveryGuardTests(TestCase):
         from shifts.services import publish_outbox_event
 
         # objects.create bypasses clean(), so an internal URL can land in the DB.
-        IntegrationConnection.objects.create(
+        hook = IntegrationConnection.objects.create(
             organization=self.t.org, location=self.t.location, provider="webhook",
             status=IntegrationStatus.CONNECTED, config={"url": "http://127.0.0.1:6379/"},
         )
+        hook.set_secrets({"signing_secret": "shh"})
+        hook.save()
         event = OutboxEvent.objects.create(
             organization=self.t.org, event_type="X", payload={}
         )

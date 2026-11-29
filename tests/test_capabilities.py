@@ -407,10 +407,12 @@ class OutboxDrainTests(TestCase):
         from shifts.models import IntegrationConnection
         from shifts.services import drain_outbox
 
-        IntegrationConnection.objects.create(
+        hook = IntegrationConnection.objects.create(
             organization=self.t.org, location=self.t.location, provider="webhook",
             status=IntegrationStatus.CONNECTED, config={"url": "https://example.com/h"},
         )
+        hook.set_secrets({"signing_secret": "shh"})
+        hook.save()
         OutboxEvent.objects.create(organization=self.t.org, event_type="TaskCompleted", payload={})
         with self._accepting_subscriber():
             result = drain_outbox()
@@ -455,10 +457,12 @@ class OutboxDrainTests(TestCase):
     def test_publisher_targets_connected_webhooks_only(self):
         from shifts.services import publish_outbox_event
 
-        IntegrationConnection.objects.create(
+        hook = IntegrationConnection.objects.create(
             organization=self.t.org, location=self.t.location, provider="webhook",
             status=IntegrationStatus.DISABLED, config={"url": "https://example.com/hook"},
         )
+        hook.set_secrets({"signing_secret": "shh"})
+        hook.save()
         event = OutboxEvent.objects.create(
             organization=self.t.org, event_type="X", payload={}
         )

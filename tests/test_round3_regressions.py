@@ -154,13 +154,16 @@ class AdminUserScopingTests(TestCase):
 
         admin_obj = ShiftAdmin(Shift, site)
         request = self._request()
+        # Warm the per-request cache (accessible_locations + effective_tier each
+        # touch membership once on a cold request).
+        admin_obj.formfield_for_foreignkey(Shift._meta.get_field("location"), request)
         with CaptureQueriesContext(connection) as ctx:
             for _ in range(4):
                 admin_obj.formfield_for_foreignkey(Shift._meta.get_field("location"), request)
         membership_queries = [
             q for q in ctx.captured_queries if "shifts_membership" in q["sql"]
         ]
-        self.assertLessEqual(len(membership_queries), 1)
+        self.assertEqual(len(membership_queries), 0)
 
 
 class DispatchKeyTests(TestCase):
@@ -482,10 +485,12 @@ class OutboxDeliverySemanticsTests(TestCase):
         from shifts.enums import IntegrationStatus
         from shifts.services import drain_outbox
 
-        IntegrationConnection.objects.create(
+        hook = IntegrationConnection.objects.create(
             organization=self.t.org, location=self.t.location, provider="webhook",
             status=IntegrationStatus.CONNECTED, config={"url": "https://example.com/h"},
         )
+        hook.set_secrets({"signing_secret": "shh"})
+        hook.save()
         OutboxEvent.objects.create(organization=self.t.org, event_type="X", payload={})
 
         with patch("shifts.webhooks.deliver", lambda url, body, headers, timeout: 200):

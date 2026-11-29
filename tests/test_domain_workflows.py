@@ -12,6 +12,7 @@ from shifts.enums import (
     EvidenceStatus,
     Priority,
     ShiftKind,
+    ShiftState,
     TaskPhase,
     TaskState,
 )
@@ -184,6 +185,8 @@ class DomainWorkflowTests(TestCase):
             summary="Delayed drinks at table 12",
             severity=Priority.HIGH,
         )
+        self.shift.state = ShiftState.CLOSED
+        self.shift.save(update_fields=["state", "updated_at"])
         packet = freeze_handoff_packet(self.shift, actor=self.user)
         self.assertEqual(packet.snapshot["active_86"][0]["item_name"], "Mint")
         self.assertEqual(packet.snapshot["incidents"][0]["summary"], "Delayed drinks at table 12")
