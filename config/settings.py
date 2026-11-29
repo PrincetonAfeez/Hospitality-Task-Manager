@@ -355,6 +355,7 @@ ANTHROPIC_API_KEY = env("ANTHROPIC_API_KEY", default="")
 # Labor / scheduling partners (7shifts, HotSchedules, Sling, When I Work).
 # LABOR_USE_FAKE forces FakeLaborGateway for all providers (tests/dev demos).
 LABOR_USE_FAKE = env.bool("LABOR_USE_FAKE", default=IS_DEV or RUNNING_TESTS)
+LABOR_ALLOW_FAKE = env.bool("LABOR_ALLOW_FAKE", default=IS_DEV or RUNNING_TESTS)
 HOTSCHEDULES_API_BASE = env(
     "HOTSCHEDULES_API_BASE", default="https://www.hotschedules.com/hs/api"
 )
@@ -367,6 +368,19 @@ TWILIO_FROM_NUMBER = env("TWILIO_FROM_NUMBER", default="")
 WEB_PUSH_VAPID_PRIVATE_KEY = env("WEB_PUSH_VAPID_PRIVATE_KEY", default="")
 WEB_PUSH_VAPID_PUBLIC_KEY = env("WEB_PUSH_VAPID_PUBLIC_KEY", default="")
 WEB_PUSH_VAPID_SUBJECT = env("WEB_PUSH_VAPID_SUBJECT", default="mailto:ops@shiftos.local")
+# Host suffixes accepted for Web Push subscriptions (EMAIL2 SSRF allowlist).
+_DEFAULT_PUSH_SUFFIXES = (
+    "fcm.googleapis.com,android.googleapis.com,"
+    "push.services.mozilla.com,push.cdn.mozilla.net,"
+    "push.apple.com,notify.windows.com,wns.windows.com"
+)
+if IS_DEV or RUNNING_TESTS:
+    _DEFAULT_PUSH_SUFFIXES += ",push.example"
+WEB_PUSH_ALLOWED_HOST_SUFFIXES = tuple(
+    s.strip()
+    for s in env("WEB_PUSH_ALLOWED_HOST_SUFFIXES", default=_DEFAULT_PUSH_SUFFIXES).split(",")
+    if s.strip()
+)
 
 BILLING_TRIAL_DAYS = int(env("BILLING_TRIAL_DAYS", default=14))
 BILLING_PERIOD_DAYS = int(env("BILLING_PERIOD_DAYS", default=30))
@@ -387,6 +401,23 @@ if not IS_DEV and not RUNNING_TESTS and BILLING_GATEWAY == "fake" and not BILLIN
         "BILLING_GATEWAY=fake is not allowed in production. Set BILLING_GATEWAY=stripe "
         "or explicitly set BILLING_ALLOW_FAKE=1 if you intend a non-charging deploy."
     )
+
+if not IS_DEV and not RUNNING_TESTS and LABOR_USE_FAKE and not LABOR_ALLOW_FAKE:
+    raise ImproperlyConfigured(
+        "LABOR_USE_FAKE=1 is not allowed in production. Unset LABOR_USE_FAKE "
+        "or explicitly set LABOR_ALLOW_FAKE=1 for a demo-only deploy."
+    )
+
+# HotSchedules base must be https to a non-private host (settings-only; no tenant override).
+if not IS_DEV and not RUNNING_TESTS:
+    from urllib.parse import urlparse as _urlparse
+
+    _hs = _urlparse(HOTSCHEDULES_API_BASE)
+    if _hs.scheme != "https" or not _hs.hostname:
+        raise ImproperlyConfigured(
+            "HOTSCHEDULES_API_BASE must be an https URL with a host "
+            "(tenant config.api_base is ignored)."
+        )
 
 if BILLING_GATEWAY == "stripe" and not RUNNING_TESTS:
     try:
